@@ -1,0 +1,149 @@
+from io import BytesIO
+import os
+from pathlib import Path
+import tempfile
+import wave
+
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse, Response
+from fastapi.staticfiles import StaticFiles
+from PIL import Image, UnidentifiedImageError
+from pydantic import BaseModel, Field
+import uvicorn
+
+from pipeline import ComicError, DEFAULT_STYLE, DEFAULT_VOICE, Services, Story, image_bytes, image_prompt
+from vision import detect
+
+ROOT = Path(__file__).resolve().parent
+app = FastAPI(title="漫画导演")
+app.mount("/assets", StaticFiles(directory=ROOT / "web"), name="assets")
+MAX_UPLOAD = 8 * 1024 * 1024
+STUDIO_VERSION = "visual-review-v1"
+
+
+@app.get("/")
+def index():
+    return FileResponse(ROOT / "web" / "index.html", headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/api/templates")
+def templates():
+    return {"version": STUDIO_VERSION, "style": DEFAULT_STYLE, "voice": DEFAULT_VOICE}
+
+
+def normalized(upload):
+    if upload is None:
+        return None
+    try:
+        raw = upload.file.read(MAX_UPLOAD + 1)
+        if len(raw) > MAX_UPLOAD:
+            raise HTTPException(413, "照片过大，请选 8 MiB 以内的图片。")
+        with Image.open(BytesIO(raw)) as image:
+            if image.width * image.height > 32_000_000:
+                raise HTTPException(413, "照片像素过多，请缩小后重试。")
+            return image_bytes(image)
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError):
+        raise HTTPException(400, "请上传有效的照片。") from None
+
+
+@app.exception_handler(ComicError)
+async def comic_error(_, error):
+    return Response(content=str(error), status_code=422, media_type="text/plain")
+
+
+@app.post("/api/analyze")
+def analyze(photo: UploadFile = File(...)):
+    result = detect(normalized(photo))
+    if not result["objects"]:
+        result["message"] = "没有检测到常见物体。可以直接手写角色名称和外形。"
+    return result
+
+
+class PlanInput(BaseModel):
+    observation: str = Field(default="", max_length=6000)
+    request: str = Field(min_length=1, max_length=2000)
+    style: str = Field(default=DEFAULT_STYLE, max_length=600)
+    voice: str = Field(default=DEFAULT_VOICE, max_length=600)
+
+
+@app.post("/api/plan")
+def plan(body: PlanInput):
+    if not body.request.strip():
+        raise ComicError("请写一句故事灵感，例如角色、场景和大概会发生的事。")
+    story = Services().plan(body.observation.strip(), body.request.strip(), body.style, body.voice)
+    return {**story.model_dump(), "image_prompts": [image_prompt(story, i) for i in range(len(story.panels))]}
+
+
+class PromptInput(BaseModel):
+    story: Story
+    revision: str = Field(default="", max_length=500)
+
+
+@app.post("/api/image-prompt/{index}")
+def preview_image_prompt(index: int, body: PromptInput):
+    if not 0 <= index < len(body.story.panels):
+        raise HTTPException(400, "没有这一格分镜。")
+    return {"prompt": image_prompt(body.story, index, body.revision)}
+
+
+@app.post("/api/illustrate/{index}")
+def illustrate(index: int, story: str = Form(...),
+               revision: str = Form(""), photo: list[UploadFile] | None = File(None),
+               previous: UploadFile | None = File(None)):
+    if not 0 <= index < 6 or len(revision) > 500 or len(story) > 40000:
+        raise HTTPException(400, "分镜编号或描述有误。")
+    try:
+        script = Story.model_validate_json(story)
+    except ValueError:
+        raise ComicError("分镜内容无效，请重新规划。") from None
+    if index >= len(script.panels):
+        raise HTTPException(400, "没有这一格分镜。")
+    service = Services()
+    if len(photo or []) > 4:
+        raise HTTPException(400, "最多提供 4 张参考图。")
+    originals = [normalized(upload) for upload in photo or []] if service.image_mode == "reference" else []
+    if service.image_mode == "reference" and not originals:
+        raise ComicError("参考图模式需要原照片。")
+    last = normalized(previous)
+    reference = Image.open(BytesIO(last)) if last else None
+    image = service.illustrate(script, index, originals, reference, revision)
+    result = BytesIO()
+    image.save(result, "PNG")
+    return Response(content=result.getvalue(), media_type="image/png")
+
+
+class NarrationInput(BaseModel):
+    story: Story
+
+
+@app.post("/api/narrate/{index}")
+def narrate(index: int, body: NarrationInput):
+    if not 0 <= index < len(body.story.panels):
+        raise HTTPException(400, "分镜编号无效。")
+    rate, pcm = Services().narrate(body.story, index)
+    result = BytesIO()
+    with wave.open(result, "wb") as target:
+        target.setparams((1, 2, rate, 0, "NONE", "not compressed"))
+        target.writeframes(pcm.astype("<i2", copy=False).tobytes())
+    return Response(content=result.getvalue(), media_type="audio/wav")
+
+
+@app.post("/api/transcribe")
+def transcribe(audio: UploadFile = File(...)):
+    data = audio.file.read(MAX_UPLOAD + 1)
+    if len(data) > MAX_UPLOAD:
+        raise HTTPException(413, "录音过大，请缩短后再试。")
+    try:
+        with wave.open(BytesIO(data), "rb") as track:
+            if track.getsampwidth() != 2 or track.getnchannels() not in (1, 2):
+                raise ValueError()
+    except (ValueError, wave.Error, EOFError):
+        raise ComicError("请上传 16 位 PCM WAV，或直接使用页面录音。") from None
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "speech.wav"
+        path.write_bytes(data)
+        return {"text": Services().transcribe(path)}
+
+
+if __name__ == "__main__":
+    uvicorn.run(app, host="127.0.0.1", port=int(os.getenv("COMIC_PORT", "7863")))
