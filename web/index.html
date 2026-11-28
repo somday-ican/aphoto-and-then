@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>漫画导演</title><link rel="stylesheet" href="/assets/style.css?v=visual-review-v1"><script defer src="/assets/studio.js?v=visual-review-v1"></script></head>
+<body><main>
+<header class="hero"><div><h1>漫画导演</h1><p>选参考图，把角色的故事画出来，再听听他们怎么说。</p></div><a href="#result">看分镜 <span aria-hidden="true">↓</span></a></header>
+<div class="workspace">
+<section class="card"><h2>参考图片</h2>
+<div class="preview" id="preview"><div id="placeholder">上传照片后在这里查看识别框</div><img id="photo" alt="参考照片"><div id="boxes" aria-hidden="true"></div></div>
+<div class="row media"><label class="button" for="upload">上传图片</label><input id="upload" type="file" accept="image/*" multiple hidden><label class="button" for="capture">拍照</label><input id="capture" type="file" accept="image/*" capture="environment" hidden><button id="detect" class="primary">本地识别</button></div>
+<div id="reference-list" class="row media" aria-label="参考图列表"></div><p id="vision-status" class="help" aria-live="polite">最多 4 张图。本地提取类别、配色、位置和外形。</p>
+<label for="observation">角色观察 <small>选填，可补写细节</small></label><textarea id="observation" rows="4" maxlength="6000" placeholder="例如：图 1 是戴蓝帽的角色，图 2 是背红书包的角色。"></textarea></section>
+<section class="card"><h2>故事灵感</h2><label for="request">一句话就能开始</label>
+<textarea id="request" rows="5" maxlength="2000" placeholder="例如：苹果和香蕉在窗边的桌上想拍张合照，最后把身上的小斑点变成了彩绘。"></textarea>
+<div class="row media"><button id="record">录音</button><label class="button" for="voice-file">上传 WAV</label><input id="voice-file" type="file" accept=".wav,audio/wav" hidden></div>
+<div class="row choices"><div><label for="style">画风 <small>可自行描述</small></label><textarea id="style" rows="2" maxlength="600"></textarea></div><div><label for="voice">配音 <small>可写角色或音色偏好</small></label><textarea id="voice" rows="2" maxlength="600"></textarea></div></div>
+<button id="plan" class="primary wide">规划故事与分镜</button><p id="story-status" class="help" aria-live="polite">写下角色、场景和大概会发生的事，DeepSeek 会补全故事，再安排分镜、旁白和对白。</p></section>
+</div>
+<section id="result" class="results"><div class="result-head"><div><h2 id="story-title">故事与分镜</h2><p id="synopsis"></p><p id="continuity" class="help">规划完成后，可以逐格查看动作、提示词和对白。</p></div><div class="row"><button id="generate-all" class="primary" disabled>生成剩余插画</button><button id="download" disabled>下载合图</button></div></div>
+<section id="overview" class="card" aria-labelledby="overview-title" hidden><h2 id="overview-title">分镜总览</h2><p class="help">点任意格查看插画和逐项验收结果。</p><div id="overview-cards"></div></section>
+<nav id="pager" aria-label="漫画翻页" hidden><button id="back">← 上一格</button><span id="page-number" aria-live="polite"></span><button id="forward">下一格 →</button></nav><div id="panels"></div></section>
+</main></body></html>

@@ -1,0 +1,256 @@
+import base64
+from io import BytesIO
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import httpx
+from fastapi.testclient import TestClient
+from PIL import Image, ImageDraw
+
+from pipeline import ComicError, Services, Story, image_bytes
+
+
+SCRIPT = {
+    "title": "水果画家", "synopsis": "两位水果画家轮流给彼此画图。",
+    "characters": [{"name": "苹果", "appearance": "红色", "voice_id": "tide"},
+                   {"name": "香蕉", "appearance": "黄色", "voice_id": "stella"}],
+    "continuity": "保留蓝星", "panels": [
+        {"action": "苹果给香蕉画蓝星", "state_before": "苹果拿笔", "state_after": "香蕉已有蓝星", "prompt": "果盘左边",
+         "lines": [{"speaker": "苹果", "text": "画颗星吧"}, {"speaker": "香蕉", "text": "好呀"}]},
+        {"action": "香蕉给苹果画花", "state_before": "香蕉带蓝星并拿笔", "state_after": "苹果得到一朵花",
+         "prompt": "果盘右边", "lines": [{"speaker": "香蕉", "text": "轮到我了"}]},
+    ],
+}
+IMAGE = Image.new("RGB", (100, 60), "pink")
+
+
+class ComicTests(unittest.TestCase):
+    def setUp(self):
+        self.requests = []
+        self.settings = {"DEEPSEEK_API_KEY": "vision-test", "IMAGE_API_KEY": "image-test"}
+        self.client = httpx.Client(transport=httpx.MockTransport(self.provider))
+        self.addCleanup(self.client.close)
+
+    def provider(self, request):
+        self.requests.append(request)
+        if request.url.path.endswith("/chat/completions"):
+            return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(SCRIPT)}}]})
+        if request.url.path.endswith("/tts"):
+            return httpx.Response(200, content=b"\x01\x00" * 10, headers={"content-type": "audio/pcm"})
+        if request.url.path.endswith("/asr"):
+            return httpx.Response(200, json={"text": "水果互相画画"})
+        buf = BytesIO()
+        IMAGE.save(buf, "PNG")
+        return httpx.Response(200, json={"data": [{"b64_json": base64.b64encode(buf.getvalue()).decode()}]})
+
+    def test_planner_sends_text_observations_only(self):
+        service = Services(self.client, self.settings)
+        story = service.plan("红苹果和黄香蕉", "互相画画", "彩铅", "苹果说话俏皮")
+        self.assertEqual(story.panels[1].action, "香蕉给苹果画花")
+        data = json.loads(self.requests[0].content)
+        self.assertEqual(data["model"], "deepseek-flash")
+        payload = json.loads(data["messages"][1]["content"])
+        self.assertEqual(payload["照片观察"], "红苹果和黄香蕉")
+        self.assertEqual(payload["画风描述"], "彩铅")
+        self.assertEqual(payload["配音描述"], "苹果说话俏皮")
+        self.assertEqual(story.art_style, "彩铅")
+        self.assertEqual([req.url.path for req in self.requests], ["/chat/completions"] * 2)
+
+    def test_local_analysis_route_without_network(self):
+        from app import app
+        fake = {"objects": [], "description": ""}
+        with patch("app.detect", return_value=fake) as detect, patch("app.Services", side_effect=AssertionError):
+            result = TestClient(app).post("/api/analyze", files={"photo": ("photo.jpg", image_bytes(IMAGE), "image/jpeg")})
+        self.assertEqual(result.status_code, 200)
+        self.assertIn("手写", result.json()["message"])
+        detect.assert_called_once()
+
+    def test_three_panel_plan_and_immediate_continuity(self):
+        third = {**SCRIPT["panels"][1], "action": "水果一起展示作品",
+                 "state_before": "双方图案已经画好", "state_after": "合照拍完",
+                 "prompt": "正面中景，香蕉展示已有蓝星，苹果展示橙花，画笔放在桌上。", "lines": []}
+        parts = {**SCRIPT, "panels": [*SCRIPT["panels"], third]}
+        service = Services(self.client, self.settings)
+        with patch.object(service, "deepseek", return_value=parts) as planning:
+            story = service.plan("苹果香蕉", "交换画笔")
+            self.assertNotIn("分镜数量", json.loads(planning.call_args.args[0]))
+        self.assertEqual(len(story.panels), 3)
+        with self.assertRaisesRegex(ComicError, "没有旁白或对白"):
+            service.narrate(story, 2)
+        service.illustrate(story, 2, image_bytes(IMAGE))
+        prompt = json.loads(self.requests[-1].content)["prompt"]
+        self.assertIn("香蕉展示已有蓝星，苹果展示橙花", prompt)
+        self.assertNotIn("合照拍完", prompt)
+        self.assertNotIn("双方图案已经画好", prompt)
+
+    def test_valid_but_wrong_speaker_goes_through_separate_review(self):
+        line = {"speaker": "苹果", "text": "快拍，趁你的小花还没干"}
+        draft = {**SCRIPT, "panels": [SCRIPT["panels"][0], {**SCRIPT["panels"][1], "lines": [line]}]}
+        reviewed = {**SCRIPT, "panels": [*SCRIPT["panels"],
+                    {**SCRIPT["panels"][1], "prompt": "两位水果靠拢展示各自的图案。",
+                     "lines": [{**line, "speaker": "香蕉"}]}]}
+        request = "最后香蕉催苹果快拍，趁苹果身上的小花还没干。"
+        service = Services(self.client, self.settings)
+        with patch.object(service, "deepseek", side_effect=[draft, reviewed]) as planner:
+            story = service.plan("两个水果", request)
+        provenance, prompt = planner.call_args.args
+        self.assertEqual(json.loads(provenance)["用户要求"], request)
+        self.assertIn("说话人", prompt)
+        self.assertEqual(len(story.panels), 3)
+        self.assertEqual(story.panels[-1].lines[0].speaker, "香蕉")
+        self.assertEqual(self.requests, [])
+
+    def test_opencv_crop_color(self):
+        from vision import palette
+        import numpy as np
+        self.assertEqual(palette(np.asarray(Image.new("RGB", (12, 12), "#dc2525")), None), "红")
+
+    def test_unrecognized_subject_still_has_local_features(self):
+        from vision import detect
+        import numpy as np
+        picture = Image.new("RGB", (160, 160), "white")
+        ImageDraw.Draw(picture).ellipse((40, 40, 120, 120), fill="#dc2525")
+        model = SimpleNamespace(predict=lambda *args, **kwargs: [
+            SimpleNamespace(boxes=SimpleNamespace(xyxy=np.array([]), cls=np.array([]), conf=np.array([])))])
+        with patch("vision.load_model", return_value=model):
+            result = detect(image_bytes(picture))
+        self.assertEqual(len(result["objects"]), 1)
+        self.assertIsNone(result["objects"][0]["confidence"])
+        self.assertIn("轮廓偏圆", result["description"])
+        self.assertIn("主要色彩：红", result["description"])
+
+    def test_blocked_network_error_explains_where_to_start(self):
+        cause = PermissionError("socket denied")
+        cause.winerror = 10013
+        failure = httpx.ConnectError("network restricted")
+        failure.__cause__ = cause
+        with patch.object(self.client, "post", side_effect=failure):
+            with self.assertRaisesRegex(ComicError, r"WinError 10013.*PowerShell"):
+                Services(self.client, self.settings).plan("苹果", "画画")
+
+    def test_rejects_wrong_speaker(self):
+        invalid = {**SCRIPT, "characters": SCRIPT["characters"][:1]}
+        with patch.object(Services, "deepseek", return_value=invalid) as planner:
+            with self.assertRaisesRegex(ComicError, "第 1 格有未登记的说话角色"):
+                Services(self.client, self.settings).plan("水果", "画画")
+            self.assertEqual(planner.call_count, 2)
+
+    def test_repair_missing_panel_field_and_accept_valid_plan(self):
+        panel = {key: value for key, value in SCRIPT["panels"][0].items() if key != "state_after"}
+        incomplete = {**SCRIPT, "panels": [panel, SCRIPT["panels"][1]]}
+        with patch.object(Services, "deepseek", side_effect=[incomplete, SCRIPT]) as planner:
+            story = Services(self.client, self.settings).plan("水果", "拍合照")
+            self.assertEqual(story.title, SCRIPT["title"])
+            self.assertEqual(planner.call_count, 2)
+            self.assertIn("分镜 → 1 → 结束状态", json.loads(planner.call_args.args[0])["校验问题"])
+
+    def test_generation_and_style(self):
+        story = Story.model_validate({**SCRIPT, "art_style": "彩铅绘本"})
+        panel = Services(self.client, self.settings).illustrate(story, 1, image_bytes(IMAGE),
+                                                               revision="背景有雨")
+        request = self.requests[0]
+        self.assertEqual(request.url.path, "/v1/images/generations")
+        self.assertEqual(request.headers["authorization"], "Bearer image-test")
+        data = json.loads(request.content)
+        self.assertEqual(data["model"], "gpt-image-2")
+        self.assertIn("彩铅", data["prompt"])
+        self.assertIn("背景有雨", data["prompt"])
+        self.assertEqual(panel.size, IMAGE.size)
+
+    def test_reference_mode_transmits_both_images(self):
+        story = Story.model_validate(SCRIPT)
+        Services(self.client, {**self.settings, "IMAGE_MODE": "reference"}).illustrate(
+            story, 1, [image_bytes(IMAGE), image_bytes(IMAGE)], IMAGE)
+        request = self.requests[0]
+        self.assertEqual(request.url.path, "/v1/images/edits")
+        self.assertIn(b'filename="reference-1.jpg"', request.content)
+        self.assertIn(b'filename="reference-2.jpg"', request.content)
+        self.assertIn(b'filename="previous-panel.jpg"', request.content)
+
+    def test_model_cast_voice_pcm_join(self):
+        rate, track = Services(self.client, self.settings).narrate(Story.model_validate(SCRIPT), 0)
+        self.assertEqual((rate, len(track)), (24000, 6020))
+        self.assertEqual([json.loads(r.content)["voice_id"] for r in self.requests], ["tide", "stella"])
+
+    def test_narration_makes_silent_panel_playable(self):
+        intro = {**SCRIPT["panels"][0], "narration": "香蕉想合照，又怕自己的斑点被看见。", "lines": []}
+        story = Story.model_validate({**SCRIPT, "narrator_voice": "tide",
+                                      "panels": [intro, SCRIPT["panels"][1]]})
+        rate, track = Services(self.client, self.settings).narrate(story, 0)
+        self.assertEqual((rate, len(track)), (24000, 10))
+        self.assertEqual(json.loads(self.requests[0].content),
+                         {"text": intro["narration"], "voice_id": "tide", "format": "pcm"})
+
+    def test_narration_precedes_dialogue_with_separate_voice(self):
+        intro = {**SCRIPT["panels"][0], "narration": "香蕉悄悄退了半步。"}
+        story = Story.model_validate({**SCRIPT, "narrator_voice": "stella", "panels": [intro, SCRIPT["panels"][1]]})
+        _, track = Services(self.client, self.settings).narrate(story, 0)
+        audio = [json.loads(r.content) for r in self.requests]
+        self.assertEqual([item["text"] for item in audio], [intro["narration"], *(line["text"] for line in intro["lines"])])
+        self.assertEqual([item["voice_id"] for item in audio], ["stella", "tide", "stella"])
+        self.assertEqual(len(track), 12030)
+
+    def test_one_sentence_story_works_without_photo_observation(self):
+        from app import app
+        brief = "苹果和香蕉在窗边想拍合照。"
+        with patch("app.Services", return_value=Services(self.client, self.settings)):
+            result = TestClient(app).post("/api/plan", json={"request": brief})
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(len(result.json()["panels"]), 2)
+        direction = json.loads(self.requests[0].content)["messages"]
+        self.assertIn("角色动机", direction[0]["content"])
+        self.assertEqual(json.loads(direction[1]["content"])["用户要求"], brief)
+        self.assertEqual(len(self.requests), 2)
+        for panel in result.json()["panels"]:
+            self.assertEqual(len(panel["visual_checks"]), 2)
+
+    def test_reviewed_visual_checks_are_shown_but_not_sent_to_image_provider(self):
+        from app import app
+        checks = ["香蕉握笔并碰到苹果肚子", "蓝星仍在香蕉身上", "只出现一支画笔"]
+        panel = {**SCRIPT["panels"][1], "visual_checks": checks}
+        reviewed = {**SCRIPT, "panels": [SCRIPT["panels"][0], panel]}
+        service = Services(self.client, self.settings)
+        with patch("app.Services", return_value=service), patch.object(service, "deepseek", side_effect=[SCRIPT, reviewed]):
+            response = TestClient(app).post("/api/plan", json={"request": "香蕉给苹果画花"})
+        self.assertEqual(response.status_code, 200)
+        result = response.json()
+        self.assertEqual(result["panels"][1]["visual_checks"], checks)
+        self.assertEqual(self.requests, [])
+        for check in checks:
+            self.assertNotIn(check, result["image_prompts"][1])
+
+    def test_invalid_checklist_is_flagged_for_the_reviewer(self):
+        invalid = {**SCRIPT, "panels": [
+            {**SCRIPT["panels"][0], "visual_checks": ["同一项", "同一项"]}, SCRIPT["panels"][1],
+        ]}
+        service = Services(self.client, self.settings)
+        with patch.object(service, "deepseek", side_effect=[invalid, SCRIPT]) as planner:
+            service.plan("水果", "拍合照")
+        review = json.loads(planner.call_args.args[0])
+        self.assertIn("成图验收项", review["校验问题"])
+
+    def test_speech_transcription_upload(self):
+        with TemporaryDirectory() as directory:
+            audio = Path(directory) / "story.wav"
+            audio.write_bytes(b"RIFF-test")
+            result = Services(self.client, self.settings).transcribe(audio)
+        self.assertEqual(result, "水果互相画画")
+        self.assertEqual(self.requests[0].url.path, "/v1/tools/asr")
+        self.assertIn(b'filename="story.wav"', self.requests[0].content)
+
+    def test_one_panel_route_makes_one_provider_request(self):
+        from app import app
+        client = TestClient(app)
+        with patch("app.Services", side_effect=AssertionError):
+            preview = client.post("/api/image-prompt/1", json={"story": SCRIPT, "revision": "雨天"})
+        self.assertEqual(preview.status_code, 200)
+        with patch("app.Services", return_value=Services(self.client, self.settings)):
+            result = client.post("/api/illustrate/1", data={"story": json.dumps(SCRIPT), "revision": "雨天"})
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.headers["content-type"], "image/png")
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(json.loads(self.requests[0].content)["prompt"], preview.json()["prompt"])
