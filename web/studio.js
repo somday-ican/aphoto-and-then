@@ -347,7 +347,7 @@ $("generate-all").onclick=()=>work($("story-status"),"正在生成整本有声�
   openReader();
 });
 $("download").onclick=()=>work($("story-status"),"正在准备合图…",async()=>{
-  const imgs=await Promise.all(state.images.map(createImageBitmap));
+  const imgs=await Promise.all(state.images.map(image => createImageBitmap(image)));
   const canvas=document.createElement("canvas"), w=840,h=560,margin=24;
   canvas.width=2*w+3*margin; canvas.height=Math.ceil(imgs.length/2)*(h+margin)+margin;
   const ctx=canvas.getContext("2d"); ctx.fillStyle="#382b51";ctx.fillRect(0,0,canvas.width,canvas.height);
