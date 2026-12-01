@@ -348,12 +348,38 @@ $("generate-all").onclick=()=>work($("story-status"),"正在生成整本有声�
 });
 $("download").onclick=()=>work($("story-status"),"正在准备合图…",async()=>{
   const imgs=await Promise.all(state.images.map(image => createImageBitmap(image)));
-  const canvas=document.createElement("canvas"), w=840,h=560,margin=24;
-  canvas.width=2*w+3*margin; canvas.height=Math.ceil(imgs.length/2)*(h+margin)+margin;
-  const ctx=canvas.getContext("2d"); ctx.fillStyle="#382b51";ctx.fillRect(0,0,canvas.width,canvas.height);
-  imgs.forEach((img,i)=>{const s=Math.min(w/img.width,h/img.height);
-    ctx.drawImage(img,margin+(i%2)*(w+margin)+(w-img.width*s)/2,margin+Math.floor(i/2)*(h+margin)+(h-img.height*s)/2,img.width*s,img.height*s); img.close();});
-  const a=document.createElement("a"); a.download="漫画合图.png"; a.href=canvas.toDataURL(); a.click();
+  const ratio=Math.max(0.75, Math.min(1.6, imgs[0].width/imgs[0].height));
+  const w=Math.round(Math.min(840, 640*ratio)), h=Math.round(w/ratio), margin=28;
+  const title=state.story?.title?.trim() || "", header=title ? 68 : 0;
+  const cols=imgs.length===1 ? 1 : 2, rows=Math.ceil(imgs.length/cols);
+  const canvas=document.createElement("canvas");
+  canvas.width=cols*w+(cols+1)*margin; canvas.height=header+rows*(h+margin)+margin;
+  const ctx=canvas.getContext("2d"); ctx.fillStyle="#382b51"; ctx.fillRect(0,0,canvas.width,canvas.height);
+  if(title){
+    ctx.fillStyle="#faf6ee"; ctx.font='700 34px Georgia,"Microsoft YaHei",sans-serif';
+    ctx.textAlign="center"; ctx.textBaseline="middle";
+    ctx.fillText(title, canvas.width/2, header/2+margin/2, canvas.width-2*margin);
+  }
+  imgs.forEach((img,i)=>{
+    const cellX=margin+(i%cols)*(w+margin), cellY=header+margin+Math.floor(i/cols)*(h+margin);
+    const s=Math.min(w/img.width, h/img.height), dw=img.width*s, dh=img.height*s;
+    const dx=cellX+(w-dw)/2, dy=cellY+(h-dh)/2;
+    ctx.drawImage(img, dx, dy, dw, dh); img.close();
+    const beat=state.story?.panels?.[i]?.beat;
+    const label=beat ? (i+1)+" · "+beat : "第 "+(i+1)+" 页";
+    ctx.font='700 22px "Microsoft YaHei",system-ui,sans-serif';
+    const padX=14, bh=38, bw=Math.ceil(ctx.measureText(label).width)+padX*2;
+    const bx=dx+14, by=dy+14, r=19;
+    ctx.save(); ctx.beginPath();
+    ctx.moveTo(bx+r,by); ctx.arcTo(bx+bw,by,bx+bw,by+bh,r); ctx.arcTo(bx+bw,by+bh,bx,by+bh,r);
+    ctx.arcTo(bx,by+bh,bx,by,r); ctx.arcTo(bx,by,bx+bw,by,r); ctx.closePath();
+    ctx.fillStyle="rgba(41,36,58,0.84)"; ctx.fill();
+    ctx.strokeStyle="rgba(255,253,250,0.65)"; ctx.lineWidth=2; ctx.stroke();
+    ctx.fillStyle="#fffdfa"; ctx.textAlign="left"; ctx.textBaseline="middle";
+    ctx.fillText(label, bx+padX, by+bh/2+1); ctx.restore();
+  });
+  const safeName=(title || "漫画合图").replace(/[\\/:*?"<>|]/g,"_")+"-合图.png";
+  const a=document.createElement("a"); a.download=safeName; a.href=canvas.toDataURL("image/png"); a.click();
   notice($("story-status"),"合图已准备下载。");
 });
 async function speech(blob){
