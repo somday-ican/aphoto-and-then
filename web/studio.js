@@ -1,4 +1,4 @@
-const studioVersion = "visual-review-v1";
+const studioVersion = "story-arc-v2";
 const backendMismatch = "页面和后端版本不一致。请打开新版地址 http://127.0.0.1:7863/，或重启你自己启动的后端后刷新。";
 let backendReady = false;
 const $ = id => document.getElementById(id);
@@ -11,7 +11,7 @@ const bookReady = () => Boolean(state.story && state.images.length === state.sto
 function addCard(index){
   const card = document.createElement("article");
   card.className = "card";
-  card.innerHTML = '<h2>第 '+(index+1)+' 格</h2><div class="frame">等待生成插画</div><p class="script"></p><details><summary>查看动作衔接与完整生图提示词</summary><p class="states script"></p><p class="prompt script"></p><button class="preview-prompt">更新提示词预览</button></details><section class="panel-review"><h3>成图验收</h3><div class="checklist"></div><button class="prepare-fixes" hidden>将未通过项填入画面调整</button></section><details class="adjustment"><summary>调整这格的画面</summary><textarea aria-label="画面调整" rows="2" maxlength="500" placeholder="例如：背景改成下雨"></textarea></details><div class="row"><button class="primary draw" disabled>生成这格插画</button><button class="voice" disabled>生成这格配音</button></div><p class="help" aria-live="polite"></p><audio controls hidden></audio>';
+  card.innerHTML = '<h2>第 '+(index+1)+' 页</h2><div class="frame">等待生成插画</div><p class="script"></p><details><summary>查看动作衔接与完整生图提示词</summary><p class="states script"></p><p class="prompt script"></p><button class="preview-prompt">更新提示词预览</button></details><section class="panel-review"><h3>成图验收</h3><div class="checklist"></div><button class="prepare-fixes" hidden>将未通过项填入画面调整</button></section><details class="adjustment"><summary>调整这页的画面</summary><textarea aria-label="画面调整" rows="2" maxlength="500" placeholder="例如：背景改成下雨"></textarea></details><div class="row"><button class="primary draw" disabled>生成这页插画</button><button class="voice" disabled>生成这页配音</button></div><p class="help" aria-live="polite"></p><audio controls hidden></audio>';
   $("panels").append(card);
   const get = query => card.querySelector(query);
   return {card, frame:get(".frame"), script:get(".script"), prompt:get(".prompt"), states:get(".states"), preview:get(".preview-prompt"), edit:get("textarea"), draw:get(".draw"),
@@ -152,14 +152,15 @@ $("plan").onclick=()=>work($("story-status"),"正在扩写故事、设计有声�
   resetDraft(); state.story=script;
   $("story-title").textContent=script.title;
   $("synopsis").textContent=script.synopsis;
-  $("continuity").textContent="跨格设定："+script.continuity;
+  $("continuity").textContent="固定场景："+script.setting+"｜跨页特征："+script.continuity;
   state.images=Array(script.panels.length).fill(null);
   state.audios=Array(script.panels.length).fill(null);
   cards=script.panels.map((p,i)=>{const c=addCard(i); const voices=Object.fromEntries(script.characters.map(actor=>[actor.name,actor.voice_id]));
     const spoken=p.lines.map(l=>l.speaker+"（"+voices[l.speaker]+"）："+l.text);
     if(p.narration?.trim()) spoken.unshift("旁白："+p.narration.trim());
-    c.script.textContent=p.action+"\n\n"+(spoken.length ? spoken.join("\n") : "这一格是静默画面。");
-    c.states.textContent="开始状态："+p.state_before+"\n结束状态："+p.state_after; c.prompt.textContent=script.image_prompts[i]; addChecklist(c,p.visual_checks); bindCard(c,i); return c;});
+    c.card.querySelector("h2").textContent="第 "+(i+1)+" 页 · "+p.beat;
+    c.script.textContent=p.action+"\n\n"+(spoken.length ? spoken.join("\n") : "这一页是静默画面。");
+    c.states.textContent="出场角色："+(p.visible_characters.join("、")||"无")+"\n开始状态："+p.state_before+"\n结束状态："+p.state_after; c.prompt.textContent=script.image_prompts[i]; addChecklist(c,p.visual_checks); bindCard(c,i); return c;});
   showPage(0);
   notice($("story-status"),"已规划 "+script.panels.length+" 格，已完成文本审稿。生图前可逐格查看完整提示词和验收项。");
   $("result").scrollIntoView({block:"start",behavior:"smooth"});
@@ -232,6 +233,7 @@ function stopAudio(){
 function renderReader(index){
   const panel=state.story.panels[index], picture=cards[index].frame.querySelector("img");
   $("reader-title").textContent=state.story.title;
+  document.querySelector(".reader-kicker").textContent="第 "+(index+1)+" 页 · "+panel.beat;
   $("reader-image").src=picture?.src || "";
   $("reader-image").alt="第 "+(index+1)+" 页插画";
   const copy=$("reader-copy"); copy.replaceChildren();
