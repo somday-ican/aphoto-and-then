@@ -34,7 +34,9 @@ IMAGE = Image.new("RGB", (100, 60), "pink")
 class ComicTests(unittest.TestCase):
     def setUp(self):
         self.requests = []
-        self.settings = {"DEEPSEEK_API_KEY": "vision-test", "IMAGE_API_KEY": "image-test"}
+        self.settings = {"DEEPSEEK_API_KEY": "vision-test", "IMAGE_API_KEY": "image-test",
+                         "LLM_PROVIDER": "deepseek", "TTS_PROVIDER": "deepseek", "ASR_PROVIDER": "deepseek",
+                         "IMAGE_PROVIDER": "openai_compatible"}
         self.client = httpx.Client(transport=httpx.MockTransport(self.provider))
         self.addCleanup(self.client.close)
 
@@ -44,6 +46,8 @@ class ComicTests(unittest.TestCase):
             if json.loads(request.content)["model"] == "qwen3-asr-flash":
                 return httpx.Response(200, json={"choices": [{"message": {"content": "水果互相画画"}}]})
             return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(SCRIPT)}}]})
+        if request.url.path.endswith("/audio/transcriptions"):
+            return httpx.Response(200, json={"text": "水果互相画画"})
         if request.url.path.endswith("/multimodal-generation/generation"):
             model = json.loads(request.content)["model"]
             if model == "qwen3-tts-flash":
@@ -62,6 +66,8 @@ class ComicTests(unittest.TestCase):
             return httpx.Response(200, json={"text": "水果互相画画"})
         buf = BytesIO()
         IMAGE.save(buf, "PNG")
+        if request.url.path.endswith("/images/generations") and json.loads(request.content)["model"] == "Kwai-Kolors/Kolors":
+            return httpx.Response(200, json={"images": [{"b64_json": base64.b64encode(buf.getvalue()).decode()}]})
         return httpx.Response(200, json={"data": [{"b64_json": base64.b64encode(buf.getvalue()).decode()}]})
 
     def test_planner_sends_text_observations_only(self):
@@ -184,22 +190,71 @@ class ComicTests(unittest.TestCase):
         self.assertEqual(panel.size, IMAGE.size)
 
     def test_dashscope_one_key_plans_story(self):
-        service = Services(self.client, {"DASHSCOPE_API_KEY": "qwen-test"})
+        service = Services(self.client, {"DASHSCOPE_API_KEY": "qwen-test", "LLM_PROVIDER": "dashscope"})
         story = service.plan("红苹果", "水果互相画画")
         self.assertEqual(story.title, SCRIPT["title"])
         self.assertEqual(len(self.requests), 2)
         self.assertTrue(all(request.url.path.endswith("/chat/completions") for request in self.requests))
         self.assertTrue(all(json.loads(request.content)["model"] == "qwen-plus" for request in self.requests))
 
+    def test_siliconflow_free_story_model(self):
+        service = Services(self.client, {"SILICONFLOW_API_KEY": "sf-test"})
+        story = service.plan("红苹果", "水果互相画画")
+        self.assertEqual(story.title, SCRIPT["title"])
+        self.assertEqual(len(self.requests), 2)
+        request = json.loads(self.requests[0].content)
+        self.assertEqual(request["model"], "Qwen/Qwen3.5-4B")
+        self.assertEqual(request["response_format"], {"type": "json_object"})
+        self.assertFalse(request["enable_thinking"])
+        self.assertEqual(self.requests[0].headers["authorization"], "Bearer sf-test")
+
+    def test_siliconflow_insufficient_balance_is_actionable(self):
+        client = httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(
+            402, json={"code": 30001, "message": "Sorry, your account balance is insufficient"})))
+        self.addCleanup(client.close)
+        with self.assertRaisesRegex(ComicError, "账户余额不足.*HTTP 402"):
+            Services(client, {"SILICONFLOW_API_KEY": "sf-test"}).plan("苹果", "画画")
+
+    def test_siliconflow_kolors_image_prompt_mode(self):
+        service = Services(self.client, {"SILICONFLOW_API_KEY": "sf-test"})
+        picture = service.illustrate(Story.model_validate(SCRIPT), 0, [image_bytes(IMAGE)], previous=IMAGE)
+        self.assertEqual(picture.size, IMAGE.size)
+        request = self.requests[0]
+        self.assertEqual(request.url.path, "/v1/images/generations")
+        payload = json.loads(request.content)
+        self.assertEqual(payload["model"], "Kwai-Kolors/Kolors")
+        self.assertEqual(payload["image_size"], "1024x1024")
+        self.assertNotIn("image", payload)
+
+    def test_siliconflow_reference_mode_uses_previous_page(self):
+        service = Services(self.client, {"SILICONFLOW_API_KEY": "sf-test", "IMAGE_MODE": "reference"})
+        service.illustrate(Story.model_validate(SCRIPT), 1, [image_bytes(IMAGE)], previous=IMAGE)
+        payload = json.loads(self.requests[0].content)
+        self.assertTrue(payload["image"].startswith("data:image/jpeg;base64,"))
+
+    def test_free_edge_voice_and_siliconflow_asr(self):
+        import numpy as np
+        service = Services(self.client, {"SILICONFLOW_API_KEY": "sf-test"})
+        with patch.object(service, "edge_speech", return_value=np.ones(10, dtype=np.int16)) as speech:
+            rate, track = service.narrate(Story.model_validate(SCRIPT), 0)
+        self.assertEqual((rate, len(track)), (24000, 6020))
+        self.assertEqual([call.args[1] for call in speech.call_args_list], ["tide", "stella"])
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "story.wav"
+            path.write_bytes(b"RIFF-test")
+            self.assertEqual(service.transcribe(path), "水果互相画画")
+        self.assertEqual(self.requests[0].url.path, "/v1/audio/transcriptions")
+        self.assertIn(b"FunAudioLLM/SenseVoiceSmall", self.requests[0].content)
+
     def test_dashscope_billing_error_is_actionable(self):
         client = httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(
             400, json={"error": {"code": "Arrearage", "message": "Access denied"}})))
         self.addCleanup(client.close)
         with self.assertRaisesRegex(ComicError, "欠费或额度不足"):
-            Services(client, {"DASHSCOPE_API_KEY": "qwen-test"}).plan("苹果", "画画")
+            Services(client, {"DASHSCOPE_API_KEY": "qwen-test", "LLM_PROVIDER": "dashscope"}).plan("苹果", "画画")
 
     def test_dashscope_image_uses_native_reference_format(self):
-        service = Services(self.client, {"DASHSCOPE_API_KEY": "qwen-test"})
+        service = Services(self.client, {"DASHSCOPE_API_KEY": "qwen-test", "IMAGE_PROVIDER": "dashscope"})
         picture = service.illustrate(Story.model_validate(SCRIPT), 1,
                                      [image_bytes(IMAGE)] * 4, previous=IMAGE)
         self.assertEqual(picture.size, IMAGE.size)
@@ -245,7 +300,8 @@ class ComicTests(unittest.TestCase):
         self.assertEqual([json.loads(r.content)["voice_id"] for r in self.requests], ["tide", "stella"])
 
     def test_dashscope_one_key_tts_and_asr(self):
-        service = Services(self.client, {"DASHSCOPE_API_KEY": "qwen-test"})
+        service = Services(self.client, {"DASHSCOPE_API_KEY": "qwen-test", "TTS_PROVIDER": "dashscope",
+                                              "ASR_PROVIDER": "dashscope"})
         rate, track = service.narrate(Story.model_validate(SCRIPT), 0)
         self.assertEqual((rate, len(track)), (24000, 6020))
         voices = [json.loads(request.content)["input"]["voice"] for request in self.requests]

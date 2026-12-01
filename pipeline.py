@@ -1,4 +1,5 @@
 import base64
+import asyncio
 from io import BytesIO
 import json
 import os
@@ -142,14 +143,17 @@ class Services:
         parent = dotenv_values(ROOT.parent / ".env") if settings is None else {}
         self.deepseek_key = local.get("DEEPSEEK_API_KEY") or parent.get("LLM_API_KEY")
         self.dashscope_key = local.get("DASHSCOPE_API_KEY")
-        self.llm_provider = local.get("LLM_PROVIDER") or ("deepseek" if self.deepseek_key else "dashscope")
-        self.tts_provider = local.get("TTS_PROVIDER") or ("deepseek" if self.deepseek_key else "dashscope")
-        self.asr_provider = local.get("ASR_PROVIDER") or ("deepseek" if self.deepseek_key else "dashscope")
-        self.image_provider = local.get("IMAGE_PROVIDER") or (
-            "openai_compatible" if local.get("IMAGE_API_KEY") else "dashscope" if self.dashscope_key else "openai_compatible")
+        self.siliconflow_key = local.get("SILICONFLOW_API_KEY")
+        self.siliconflow_url = (local.get("SILICONFLOW_BASE_URL") or "https://api.siliconflow.cn/v1").rstrip("/")
+        self.llm_provider = local.get("LLM_PROVIDER") or "siliconflow"
+        self.tts_provider = local.get("TTS_PROVIDER") or "edge"
+        self.asr_provider = local.get("ASR_PROVIDER") or "siliconflow"
+        self.image_provider = local.get("IMAGE_PROVIDER") or "siliconflow"
+        self.llm_model = local.get("LLM_MODEL") or "Qwen/Qwen3.5-4B"
         self.image_key = local.get("IMAGE_API_KEY")
         self.image_url = (local.get("IMAGE_BASE_URL") or "https://api.foxcoding.ai/v1").rstrip("/")
         self.image_model = local.get("IMAGE_MODEL") or (
+            "Kwai-Kolors/Kolors" if self.image_provider == "siliconflow" else
             "qwen-image-3.0" if self.image_provider == "dashscope" else "gpt-image-2")
         self.image_mode = local.get("IMAGE_MODE") or ("auto" if self.image_provider == "dashscope" else "prompt")
         self.dashscope_url = (local.get("DASHSCOPE_BASE_URL") or "https://dashscope.aliyuncs.com/api/v1").rstrip("/")
@@ -172,6 +176,8 @@ class Services:
                 code = ""
             if code == "Arrearage":
                 raise ComicError(f"{label}返回账户欠费或额度不足（Arrearage）。请检查百炼账户余额。") from None
+            if error.response.status_code == 402 or str(code) == "30001":
+                raise ComicError(f"{label}返回账户余额不足（HTTP 402）。请检查对应平台的余额或试用额度。") from None
             raise ComicError(f"{label}返回 HTTP {error.response.status_code}。请检查权限、额度或请求配置。") from None
         except httpx.RequestError as error:
             cause = error
@@ -205,6 +211,18 @@ class Services:
         except (ValueError, TypeError, KeyError, IndexError):
             raise ComicError("百炼故事规划未返回可读取的 JSON，请重试。") from None
 
+    def siliconflow(self, text, system):
+        response = self.request(f"{self.siliconflow_url}/chat/completions", self.siliconflow_key,
+                                "硅基流动故事规划", json={
+            "model": self.llm_model, "response_format": {"type": "json_object"},
+            "enable_thinking": False, "max_tokens": 6000,
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": text}],
+        })
+        try:
+            return json.loads(response.json()["choices"][0]["message"]["content"])
+        except (ValueError, TypeError, KeyError, IndexError):
+            raise ComicError("硅基流动故事规划未返回可读取的 JSON，请重试。") from None
+
     def plan(self, observation, request, style=DEFAULT_STYLE, voice=DEFAULT_VOICE):
         style = style.strip() or DEFAULT_STYLE
         voice = voice.strip() or DEFAULT_VOICE
@@ -225,7 +243,10 @@ class Services:
         }
         payload = {"照片观察": observation, "用户要求": request, "画风描述": style, "配音描述": voice,
                    "JSON结构": format_example}
-        planner = self.qwen if self.llm_provider == "dashscope" else self.deepseek
+        planner = {"siliconflow": self.siliconflow, "dashscope": self.qwen,
+                   "deepseek": self.deepseek}.get(self.llm_provider)
+        if planner is None:
+            raise ComicError("LLM_PROVIDER 只能是 siliconflow、dashscope 或 deepseek。")
         draft = planner(json.dumps(payload, ensure_ascii=False), DIRECTOR_PROMPT)
         review = {**payload, "原分镜": draft}
         try:
@@ -250,7 +271,20 @@ class Services:
 
     def illustrate(self, story, index, originals, previous=None, revision=""):
         prompt = image_prompt(story, index, revision)
-        if self.image_provider == "dashscope":
+        if self.image_provider == "siliconflow":
+            payload = {"model": self.image_model, "prompt": prompt, "image_size": "1024x1024",
+                       "num_inference_steps": 20, "guidance_scale": 7.5}
+            if self.image_mode in ("auto", "reference"):
+                reference = image_bytes(previous) if previous is not None else originals[0] if originals else None
+                if reference is not None:
+                    payload["image"] = "data:image/jpeg;base64," + base64.b64encode(reference).decode("ascii")
+            response = self.request(f"{self.siliconflow_url}/images/generations", self.siliconflow_key,
+                                    "硅基流动可图生图", json=payload)
+            try:
+                item = response.json()["images"][0]
+            except (ValueError, KeyError, IndexError, TypeError):
+                raise ComicError("硅基流动可图未返回可读取的图片地址。") from None
+        elif self.image_provider == "dashscope":
             content = []
             if self.image_mode in ("auto", "reference"):
                 refs = originals[:2] if previous is not None else originals[:3]
@@ -306,6 +340,18 @@ class Services:
             raise ComicError("生图接口未返回可读取的图片。") from None
 
     def transcribe(self, path):
+        if self.asr_provider == "siliconflow":
+            with Path(path).open("rb") as audio:
+                response = self.request(f"{self.siliconflow_url}/audio/transcriptions", self.siliconflow_key,
+                                        "硅基流动语音转写", data={"model": "FunAudioLLM/SenseVoiceSmall"},
+                                        files={"file": ("story.wav", audio, "audio/wav")})
+            try:
+                text = response.json()["text"].strip()
+            except (ValueError, KeyError, TypeError, AttributeError):
+                raise ComicError("硅基流动语音转写未返回可读文字。") from None
+            if not text:
+                raise ComicError("未听清故事要求，请重新录音或直接输入。")
+            return text
         if self.asr_provider == "dashscope":
             data = "data:audio/wav;base64," + base64.b64encode(Path(path).read_bytes()).decode("ascii")
             response = self.request(f"{self.dashscope_chat_url}/chat/completions", self.dashscope_key,
@@ -321,6 +367,8 @@ class Services:
             if not text:
                 raise ComicError("未听清故事要求，请重新录音或直接输入。")
             return text
+        if self.asr_provider != "deepseek":
+            raise ComicError("ASR_PROVIDER 只能是 siliconflow、dashscope 或 deepseek。")
         with Path(path).open("rb") as audio:
             response = self.request("https://api.deepseek.com/v1/tools/asr", self.deepseek_key, "语音转写",
                                     files={"file": ("story.wav", audio, "audio/wav")})
@@ -343,7 +391,9 @@ class Services:
         parts = []
         rate = 24000
         for content, voice_id in segments:
-            if self.tts_provider == "dashscope":
+            if self.tts_provider == "edge":
+                parts.append(self.edge_speech(content, voice_id))
+            elif self.tts_provider == "dashscope":
                 response = self.request(f"{self.dashscope_url}/services/aigc/multimodal-generation/generation",
                                         self.dashscope_key, "百炼语音合成", json={
                     "model": "qwen3-tts-flash",
@@ -368,12 +418,37 @@ class Services:
                     parts.append(np.frombuffer(raw, dtype="<i2"))
                 except (ValueError, KeyError, TypeError, OSError, wave.Error, httpx.HTTPError):
                     raise ComicError("百炼语音合成未返回兼容的 24 kHz 单声道 WAV。") from None
-            else:
+            elif self.tts_provider == "deepseek":
                 response = self.request("https://api.deepseek.com/v1/tools/tts", self.deepseek_key, "语音合成",
                                         json={"text": content, "voice_id": voice_id, "format": "pcm"})
                 if not response.content or len(response.content) % 2 or not response.headers.get("content-type", "").startswith("audio/"):
                     raise ComicError("配音接口未返回兼容的 PCM 音频。")
                 parts.append(np.frombuffer(response.content, dtype="<i2"))
+            else:
+                raise ComicError("TTS_PROVIDER 只能是 edge、dashscope 或 deepseek。")
         silence = np.zeros(rate // 4, dtype=np.int16)
         return rate, np.concatenate([segment for i, part in enumerate(parts)
                                      for segment in ((silence, part) if i else (part,))])
+
+    @staticmethod
+    def edge_speech(content, voice_id):
+        import edge_tts
+        import miniaudio
+
+        async def synthesize():
+            data = bytearray()
+            voice = "zh-CN-XiaoxiaoNeural" if voice_id == "stella" else "zh-CN-YunxiNeural"
+            async for chunk in edge_tts.Communicate(content, voice).stream():
+                if chunk["type"] == "audio":
+                    data.extend(chunk["data"])
+            return bytes(data)
+
+        try:
+            encoded = asyncio.run(synthesize())
+            if not encoded:
+                raise ValueError("empty audio")
+            sound = miniaudio.decode(encoded, output_format=miniaudio.SampleFormat.SIGNED16,
+                                     nchannels=1, sample_rate=24000)
+            return np.frombuffer(sound.samples.tobytes(), dtype="<i2")
+        except Exception:
+            raise ComicError("免费在线配音失败。请检查网络，稍后重试这一页。") from None

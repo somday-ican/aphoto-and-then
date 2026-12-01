@@ -22,7 +22,7 @@ $env:COMIC_PORT = "7865"
 python app.py
 ```
 
-将目录下的 `.env.example` 复制为 `.env`，填入北京地域的 `DASHSCOPE_API_KEY`。默认使用百炼的 `qwen-plus` 规划故事、`qwen-image-3.0` 生成插画、`qwen3-tts-flash` 配音、`qwen3-asr-flash` 转写录音。所有调用由 Python 后端完成，Key 不会进入浏览器。也可在 `.env` 中改用旧的 DeepSeek / FoxCoding 配置；原课程目录的上级 `.env` 中的 `LLM_API_KEY` 仍可供 DeepSeek 方案沿用。真实 Key 仅保存在本地配置。若从 GitHub 独立检出，请从 [YOLO26 模型页](https://huggingface.co/Ultralytics/YOLO26)获取 `yolo26n.pt`，放到 `app.py` 同目录。本地已有课程权重时可沿用课程目录的 `lab/yolo26n.pt`。
+使用 Python 3.11+。将目录下的 `.env.example` 复制为 `.env`，填入 `SILICONFLOW_API_KEY`；如果 Key 已在 `~/.zshrc`，请在启动应用的终端中先运行 `source ~/.zshrc`。默认使用硅基流动的 `Qwen/Qwen3.5-4B` 规划故事、`Kwai-Kolors/Kolors`（可图）生成插画、`FunAudioLLM/SenseVoiceSmall` 转写录音；配音使用无需 Key 的在线 `edge-tts`。Key 只由 Python 后端读取，不会进入浏览器或仓库。真实 Key 仅保存在本地环境变量或未跟踪的 `.env`。若从 GitHub 独立检出，请从 [YOLO26 模型页](https://huggingface.co/Ultralytics/YOLO26)获取 `yolo26n.pt`，放到 `app.py` 同目录。本地已有课程权重时可沿用课程目录的 `lab/yolo26n.pt`。
 
 ## 一次试玩
 
@@ -41,11 +41,10 @@ python app.py
 - 每格默认提供 2–3 条可从单张画面判断的验收项。生图前可以先读清单，成图后逐项标记「通过」或「需修正」。分镜总览直接使用已经生成的图片，未生成的格会显示占位。
 - 点「将未通过项填入画面调整」会把这些检查项整理为纠错要求，随后可以先更新预览，再手动重画。成功重画后，只有该格的验收状态会重置。验收状态保存在当前页面会话，标记和整理修改文字均不调用生图服务。
 - 每格的旁白补充人物动机、转折或画面之间发生的事，与对白分开显示。整本生成会逐格合成音频，旁白先播放，再按顺序播放角色对白；静默格会直接翻页。配音按片段调用接口，不会触发生图。阅读界面只展示插画和故事文字，提示词与验收项仍留在编辑界面。
-- 界面使用 HTML、CSS 和 JavaScript，FastAPI 提供本地接口。百炼默认 `IMAGE_MODE=auto`：有参考照片时传入最多 3 张图；第二页起优先使用前两张源图和上一页插画，便于保持角色外观。没有图片时按文本生图。`IMAGE_MODE=prompt` 可强制仅使用文本。
-- 百炼生图走已实测成功的 DashScope 原生接口 `POST /api/v1/services/aigc/multimodal-generation/generation`。当前 Key 的 OpenAI 兼容生图地址返回 404，因此本项目没有用它。旧 FoxCoding 配置仍可用，但其参考图 `/images/edits` 模式尚未在服务商端实测。
-- 默认温暖的水彩绘本画风与自然亲切的中文对白，也可自由描述。百炼配音使用 `qwen3-tts-flash`：内部 `stella` 对应 Cherry，`tide` 对应 Ethan。角色音色由模型在这两种音色中选择；旧 DeepSeek 配音方案仍使用 Stella 和 Tide。配音描述会影响台词与选声，不能创建任意新音色。
+- 界面使用 HTML、CSS 和 JavaScript，FastAPI 提供本地接口。硅基流动默认 `IMAGE_MODE=prompt`：照片识别结果进入故事规划与插画提示词，可图按文本生成 1024×1024 插画。实验性的 `IMAGE_MODE=reference` 或 `auto` 会向可图接口传一张图片：第一页传第一张原图，后续页优先传上一页插画。该模式尚未在线验证，不能保证角色外观不漂移。
+- 默认温暖的水彩绘本画风与自然亲切的中文对白，也可自由描述。`edge-tts` 把内部音色 `stella` 映射到中文晓晓、`tide` 映射到中文云希；生成的 MP3 在后端转成 24 kHz 单声道 PCM，与各格文字一起进入阅读界面。该在线服务不需要 API Key，但运行时仍需联网。配音描述会影响台词与选声，不能创建任意新音色。
 
-百炼当前 Key 的短文本 `qwen-plus` JSON 请求、图片生成和语音合成请求已成功；一次完整四页规划请求返回 `Arrearage`（账户欠费或额度不足），所以还不能据此声称整本绘本已在该账户完成在线联调。请先检查百炼账户余额/试用额度，再做完整演示。
+2026-12-01 用本机 `~/.zshrc` 中的 SiliconFlow Key 分别测试了短 JSON 规划、可图单图和 SenseVoiceSmall 语音识别，三项均返回 HTTP 402、错误码 `30001`（账户余额不足）。因此当前不能声称这套 Key 已完成整本绘本在线联调。请检查硅基流动账户余额或试用额度，再重测完整流程。`edge-tts` 已独立在线合成短句并解码成功。
 
 ## 功能测试
 
