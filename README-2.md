@@ -22,7 +22,7 @@ $env:COMIC_PORT = "7865"
 python app.py
 ```
 
-使用 Python 3.11+。将目录下的 `.env.example` 复制为 `.env`，填入 `SILICONFLOW_API_KEY`；如果 Key 已在 `~/.zshrc`，请在启动应用的终端中先运行 `source ~/.zshrc`。默认使用硅基流动的 `Qwen/Qwen3.5-4B` 规划故事、`Kwai-Kolors/Kolors`（可图）生成插画、`FunAudioLLM/SenseVoiceSmall` 转写录音；配音使用无需 Key 的在线 `edge-tts`。Key 只由 Python 后端读取，不会进入浏览器或仓库。真实 Key 仅保存在本地环境变量或未跟踪的 `.env`。若从 GitHub 独立检出，请从 [YOLO26 模型页](https://huggingface.co/Ultralytics/YOLO26)获取 `yolo26n.pt`，放到 `app.py` 同目录。本地已有课程权重时可沿用课程目录的 `lab/yolo26n.pt`。
+使用 Python 3.11+。将目录下的 `.env.example` 复制为 `.env`，填入 `SCHOOL_API_KEY`、`SCHOOL_BASE_URL` 和 `SILICONFLOW_API_KEY`；如果这三个变量已在 `~/.zshrc`，请在启动应用的终端中先运行 `source ~/.zshrc`。默认用学校接口的 `deepseek-chat` 规划故事、硅基流动的免费 `Kwai-Kolors/Kolors`（可图）生成插画、免费 `FunAudioLLM/SenseVoiceSmall` 转写录音；配音使用无需 Key 的在线 `edge-tts`。Key 只由 Python 后端读取，不会进入浏览器或仓库。真实 Key 仅保存在本地环境变量或未跟踪的 `.env`。若从 GitHub 独立检出，请从 [YOLO26 模型页](https://huggingface.co/Ultralytics/YOLO26)获取 `yolo26n.pt`，放到 `app.py` 同目录。本地已有课程权重时可沿用课程目录的 `lab/yolo26n.pt`。
 
 ## 一次试玩
 
@@ -34,7 +34,7 @@ python app.py
 ## 接口与模板
 
 - 视觉模块在本地用 YOLO26n 检测通用物体，OpenCV 从检测框或纯色背景下的前景估计构图几何和颜色。它不能读出动漫角色身份，也不能可靠地区分「帽子」等语义细节，复杂背景、角色贴边时也可能分不出前景。默认使用项目目录内的 `yolo26n.pt`，也可使用课程根目录的 `lab/yolo26n.pt`。
-- 导演和审稿规则分别在 `prompts/director.md` 与 `prompts/reviewer.md`。导演负责把每页描述成一个可画的静止瞬间，并安排相邻页的因果推进。审稿对照原故事检查结局、道具交接、跨页痕迹和说话人，也会收到初稿的结构校验问题。审稿后结构仍无效时，页面显示具体原因。
+- 导演和审稿规则分别在 `prompts/director.md` 与 `prompts/reviewer.md`。导演负责把每页描述成一个可画的静止瞬间，并安排相邻页的因果推进。审稿对照原故事检查结局、道具交接、跨页痕迹和说话人，也会收到初稿的结构校验问题。审稿后结构仍无效时，再把具体错误交给同一个规划模型修复一次；仍无效才在页面显示原因。
 - `setting` 固定整本故事的地点与环境，`continuity` 记录角色和道具的稳定特征；每页的 `visible_characters` 指定真正出场的角色。生图提示词拼装时只加入本页角色外形和全书固定设定，未来才发生的情节须留在对应页的画面描述中。
 - 模板借鉴 [Scenario Storyboards](https://github.com/scenario-labs/skills/blob/main/skills/scenario-storyboards/SKILL.md) 的逐格角色一致性、[AI-Film-Skill-OS](https://github.com/peakdong68/AI-Film-Skill-OS/blob/main/.claude/skills/storyboard-prompt/SKILL.md) 的单格镜头描述，以及 [ComicStudio](https://github.com/CallmeTruong/Comic_Studio) 的生成前分镜检查。
 - 分镜规划和提示词预览都不会调用生图服务。审稿是模型对文本的检查，成图是否准确需另行核对。改动当前格的画面描述后，可点「更新提示词预览」核对再生成。
@@ -44,7 +44,7 @@ python app.py
 - 界面使用 HTML、CSS 和 JavaScript，FastAPI 提供本地接口。硅基流动默认 `IMAGE_MODE=prompt`：照片识别结果进入故事规划与插画提示词，可图按文本生成 1024×1024 插画。实验性的 `IMAGE_MODE=reference` 或 `auto` 会向可图接口传一张图片：第一页传第一张原图，后续页优先传上一页插画。该模式尚未在线验证，不能保证角色外观不漂移。
 - 默认温暖的水彩绘本画风与自然亲切的中文对白，也可自由描述。`edge-tts` 把内部音色 `stella` 映射到中文晓晓、`tide` 映射到中文云希；生成的 MP3 在后端转成 24 kHz 单声道 PCM，与各格文字一起进入阅读界面。该在线服务不需要 API Key，但运行时仍需联网。配音描述会影响台词与选声，不能创建任意新音色。
 
-2026-12-01 用本机 `~/.zshrc` 中的 SiliconFlow Key 分别测试了短 JSON 规划、可图单图和 SenseVoiceSmall 语音识别，三项均返回 HTTP 402、错误码 `30001`（账户余额不足）。因此当前不能声称这套 Key 已完成整本绘本在线联调。请检查硅基流动账户余额或试用额度，再重测完整流程。`edge-tts` 已独立在线合成短句并解码成功。
+2026-12-01 实测学校 `deepseek-chat` 的最小 JSON 请求成功，并将同一则小猫与马克杯的故事规划为 5 页，通过结构校验。硅基流动充值后，免费可图接口返回 1 张图片的地址，免费 SenseVoiceSmall 接受了一段测试录音；`edge-tts` 在线合成短句并解码成功。上述只是分模块验证，尚未完成整本绘本的在线生图、配音与翻页联调。早先使用免费 4B 文本模型时曾出现未登记出场角色，故加入了一次定向结构修复；现已改用学校文本接口。
 
 ## 功能测试
 

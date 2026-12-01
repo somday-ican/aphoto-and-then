@@ -163,7 +163,16 @@ class ComicTests(unittest.TestCase):
         with patch.object(Services, "deepseek", return_value=invalid) as planner:
             with self.assertRaisesRegex(ComicError, "第 1 格有未登记的说话角色"):
                 Services(self.client, self.settings).plan("水果", "画画")
-            self.assertEqual(planner.call_count, 2)
+            self.assertEqual(planner.call_count, 3)
+
+    def test_repairs_reviewed_story_after_schema_failure(self):
+        invalid = {**SCRIPT, "panels": [SCRIPT["panels"][0],
+                    {**SCRIPT["panels"][1], "visible_characters": ["未登记角色"]}]}
+        with patch.object(Services, "deepseek", side_effect=[SCRIPT, invalid, SCRIPT]) as planner:
+            story = Services(self.client, self.settings).plan("水果", "画画")
+        self.assertEqual(story.title, SCRIPT["title"])
+        self.assertEqual(planner.call_count, 3)
+        self.assertIn("未登记的出场角色", json.loads(planner.call_args.args[0])["校验问题"])
 
     def test_repair_missing_panel_field_and_accept_valid_plan(self):
         panel = {key: value for key, value in SCRIPT["panels"][0].items() if key != "state_after"}
@@ -198,7 +207,7 @@ class ComicTests(unittest.TestCase):
         self.assertTrue(all(json.loads(request.content)["model"] == "qwen-plus" for request in self.requests))
 
     def test_siliconflow_free_story_model(self):
-        service = Services(self.client, {"SILICONFLOW_API_KEY": "sf-test"})
+        service = Services(self.client, {"SILICONFLOW_API_KEY": "sf-test", "LLM_PROVIDER": "siliconflow"})
         story = service.plan("红苹果", "水果互相画画")
         self.assertEqual(story.title, SCRIPT["title"])
         self.assertEqual(len(self.requests), 2)
@@ -213,7 +222,17 @@ class ComicTests(unittest.TestCase):
             402, json={"code": 30001, "message": "Sorry, your account balance is insufficient"})))
         self.addCleanup(client.close)
         with self.assertRaisesRegex(ComicError, "账户余额不足.*HTTP 402"):
-            Services(client, {"SILICONFLOW_API_KEY": "sf-test"}).plan("苹果", "画画")
+            Services(client, {"SILICONFLOW_API_KEY": "sf-test", "LLM_PROVIDER": "siliconflow"}).plan("苹果", "画画")
+
+    def test_school_deepseek_chat_is_default_planner(self):
+        service = Services(self.client, {"SCHOOL_API_KEY": "school-test",
+                                              "SCHOOL_BASE_URL": "https://school.example/api/v1"})
+        story = service.plan("红苹果", "水果互相画画")
+        self.assertEqual(story.title, SCRIPT["title"])
+        self.assertEqual(len(self.requests), 2)
+        self.assertTrue(all(request.url.path == "/api/v1/chat/completions" for request in self.requests))
+        self.assertTrue(all(json.loads(request.content)["model"] == "deepseek-chat" for request in self.requests))
+        self.assertEqual(self.requests[0].headers["authorization"], "Bearer school-test")
 
     def test_siliconflow_kolors_image_prompt_mode(self):
         service = Services(self.client, {"SILICONFLOW_API_KEY": "sf-test"})

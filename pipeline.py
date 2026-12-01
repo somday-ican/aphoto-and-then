@@ -143,9 +143,11 @@ class Services:
         parent = dotenv_values(ROOT.parent / ".env") if settings is None else {}
         self.deepseek_key = local.get("DEEPSEEK_API_KEY") or parent.get("LLM_API_KEY")
         self.dashscope_key = local.get("DASHSCOPE_API_KEY")
+        self.school_key = local.get("SCHOOL_API_KEY")
+        self.school_url = (local.get("SCHOOL_BASE_URL") or "").rstrip("/")
         self.siliconflow_key = local.get("SILICONFLOW_API_KEY")
         self.siliconflow_url = (local.get("SILICONFLOW_BASE_URL") or "https://api.siliconflow.cn/v1").rstrip("/")
-        self.llm_provider = local.get("LLM_PROVIDER") or "siliconflow"
+        self.llm_provider = local.get("LLM_PROVIDER") or "school"
         self.tts_provider = local.get("TTS_PROVIDER") or "edge"
         self.asr_provider = local.get("ASR_PROVIDER") or "siliconflow"
         self.image_provider = local.get("IMAGE_PROVIDER") or "siliconflow"
@@ -223,6 +225,20 @@ class Services:
         except (ValueError, TypeError, KeyError, IndexError):
             raise ComicError("硅基流动故事规划未返回可读取的 JSON，请重试。") from None
 
+    def school(self, text, system):
+        if not self.school_url:
+            raise ComicError("请先配置 SCHOOL_BASE_URL。")
+        response = self.request(f"{self.school_url}/chat/completions", self.school_key,
+                                "学校故事规划", json={
+            "model": "deepseek-chat", "response_format": {"type": "json_object"},
+            "max_tokens": 6000,
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": text}],
+        })
+        try:
+            return json.loads(response.json()["choices"][0]["message"]["content"])
+        except (ValueError, TypeError, KeyError, IndexError):
+            raise ComicError("学校故事规划未返回可读取的 JSON，请重试。") from None
+
     def plan(self, observation, request, style=DEFAULT_STYLE, voice=DEFAULT_VOICE):
         style = style.strip() or DEFAULT_STYLE
         voice = voice.strip() or DEFAULT_VOICE
@@ -243,10 +259,10 @@ class Services:
         }
         payload = {"照片观察": observation, "用户要求": request, "画风描述": style, "配音描述": voice,
                    "JSON结构": format_example}
-        planner = {"siliconflow": self.siliconflow, "dashscope": self.qwen,
+        planner = {"school": self.school, "siliconflow": self.siliconflow, "dashscope": self.qwen,
                    "deepseek": self.deepseek}.get(self.llm_provider)
         if planner is None:
-            raise ComicError("LLM_PROVIDER 只能是 siliconflow、dashscope 或 deepseek。")
+            raise ComicError("LLM_PROVIDER 只能是 school、siliconflow、dashscope 或 deepseek。")
         draft = planner(json.dumps(payload, ensure_ascii=False), DIRECTOR_PROMPT)
         review = {**payload, "原分镜": draft}
         try:
@@ -254,20 +270,26 @@ class Services:
         except ValidationError as error:
             review["校验问题"] = story_issue(error)
         reviewed = planner(json.dumps(review, ensure_ascii=False), REVIEWER_PROMPT)
-        try:
-            story = Story.model_validate(reviewed)
-            panels = [
-                panel if panel.visual_checks else panel.model_copy(update={
-                    "visual_checks": [
-                        f"核对主要动作：{panel.action[:87]}",
-                        "核对本格可见角色、道具归属和已经出现的图案。",
-                    ],
-                })
-                for panel in story.panels
-            ]
-            return story.model_copy(update={"art_style": style, "panels": panels})
-        except ValidationError as error:
-            raise ComicError(f"分镜审稿后仍未通过校验。{story_issue(error)}。") from None
+        for attempt in range(2):
+            try:
+                story = Story.model_validate(reviewed)
+                panels = [
+                    panel if panel.visual_checks else panel.model_copy(update={
+                        "visual_checks": [
+                            f"核对主要动作：{panel.action[:87]}",
+                            "核对本格可见角色、道具归属和已经出现的图案。",
+                        ],
+                    })
+                    for panel in story.panels
+                ]
+                return story.model_copy(update={"art_style": style, "panels": panels})
+            except ValidationError as error:
+                issue = story_issue(error)
+                if attempt:
+                    raise ComicError(f"分镜修复后仍未通过校验。{issue}。") from None
+                repair = {**payload, "原分镜": reviewed, "校验问题": issue,
+                          "修复要求": "只输出修正后的完整 JSON。先核对角色名单、各页出场角色和说话人完全一致，再核对所有必填字段；保留故事因果和已确定的角色外形。"}
+                reviewed = planner(json.dumps(repair, ensure_ascii=False), REVIEWER_PROMPT)
 
     def illustrate(self, story, index, originals, previous=None, revision=""):
         prompt = image_prompt(story, index, revision)
