@@ -1,13 +1,17 @@
-const studioVersion = "visual-review-v1";
+const studioVersion = "story-arc-v2";
 const backendMismatch = "页面和后端版本不一致。请打开新版地址 http://127.0.0.1:7863/，或重启你自己启动的后端后刷新。";
 let backendReady = false;
 const $ = id => document.getElementById(id);
-const state = {references:[], active:0, story:null, images:[], page:0, busy:false};
+const state = {references:[], active:0, story:null, images:[], audios:[], page:0, busy:false};
 let cards = [];
+const reader = $("reader");
+const hasSpeech = panel => Boolean(panel.narration?.trim() || panel.lines?.length);
+const bookReady = () => Boolean(state.story && state.images.length === state.story.panels.length &&
+  state.images.every(Boolean) && state.story.panels.every((panel,i) => !hasSpeech(panel) || state.audios[i]));
 function addCard(index){
   const card = document.createElement("article");
   card.className = "card";
-  card.innerHTML = '<h2>第 '+(index+1)+' 格</h2><div class="frame">等待生成插画</div><p class="script"></p><details><summary>查看动作衔接与完整生图提示词</summary><p class="states script"></p><p class="prompt script"></p><button class="preview-prompt">更新提示词预览</button></details><section class="panel-review"><h3>成图验收</h3><div class="checklist"></div><button class="prepare-fixes" hidden>将未通过项填入画面调整</button></section><details class="adjustment"><summary>调整这格的画面</summary><textarea aria-label="画面调整" rows="2" maxlength="500" placeholder="例如：背景改成下雨"></textarea></details><div class="row"><button class="primary draw" disabled>生成这格插画</button><button class="voice" disabled>生成这格配音</button></div><p class="help" aria-live="polite"></p><audio controls hidden></audio>';
+  card.innerHTML = '<h2>第 '+(index+1)+' 页</h2><div class="frame">等待生成插画</div><p class="script"></p><details><summary>查看动作衔接与完整生图提示词</summary><p class="states script"></p><p class="prompt script"></p><button class="preview-prompt">更新提示词预览</button></details><section class="panel-review"><h3>成图验收</h3><div class="checklist"></div><button class="prepare-fixes" hidden>将未通过项填入画面调整</button></section><details class="adjustment"><summary>调整这页的画面</summary><textarea aria-label="画面调整" rows="2" maxlength="500" placeholder="例如：背景改成下雨"></textarea></details><div class="row"><button class="primary draw" disabled>生成这页插画</button><button class="voice" disabled>生成这页配音</button></div><p class="help" aria-live="polite"></p><audio controls hidden></audio>';
   $("panels").append(card);
   const get = query => card.querySelector(query);
   return {card, frame:get(".frame"), script:get(".script"), prompt:get(".prompt"), states:get(".states"), preview:get(".preview-prompt"), edit:get("textarea"), draw:get(".draw"),
@@ -21,7 +25,10 @@ function buttons(){
   if($("remove-reference")) $("remove-reference").disabled=state.busy;
   cards.forEach((c,i) => { c.draw.disabled = state.busy || !state.story; c.voice.disabled = c.draw.disabled || (!state.story?.panels[i].narration?.trim() && !state.story?.panels[i].lines.length); c.preview.disabled=c.draw.disabled; c.edit.disabled=state.busy; c.prepare.disabled=state.busy; c.checks.forEach(check=>{check.select.disabled=state.busy || !state.images[i];}); });
   $("download").disabled = state.busy || !state.images.length || state.images.some(image => !image);
-  $("generate-all").disabled = state.busy || !state.story || state.images.every(Boolean);
+  $("generate-all").disabled = state.busy || !state.story || bookReady();
+  $("generate-all").textContent = bookReady() ? "整本绘本已生成" :
+    state.images.some(Boolean) || state.audios.some(Boolean) ? "继续生成整本绘本" : "生成整本绘本";
+  $("open-reader").disabled = state.busy || !bookReady();
 }
 function notice(el,message,error=false){el.textContent=message;el.dataset.error=error;}
 async function call(path,body){
@@ -43,7 +50,11 @@ async function work(el,pending,fn){
   finally { state.busy=false; buttons(); }
 }
 function resetDraft(){
-  state.story=null; state.images=[]; state.page=0; $("story-title").textContent="故事与分镜"; $("synopsis").textContent="";
+  stopAudio();
+  if(reader.open) reader.close();
+  $("reader-audio").removeAttribute("src"); $("reader-audio").load();
+  $("reader-image").removeAttribute("src");
+  state.story=null; state.images=[]; state.audios=[]; state.page=0; $("story-title").textContent="故事与分镜"; $("synopsis").textContent="";
   $("continuity").textContent="规划完成后，可以逐格查看动作、提示词和对白。";
   cards.forEach(c=>{
     const image=c.frame.querySelector("img"); if(image) URL.revokeObjectURL(image.src);
@@ -141,13 +152,15 @@ $("plan").onclick=()=>work($("story-status"),"正在扩写故事、设计有声�
   resetDraft(); state.story=script;
   $("story-title").textContent=script.title;
   $("synopsis").textContent=script.synopsis;
-  $("continuity").textContent="跨格设定："+script.continuity;
+  $("continuity").textContent="固定场景："+script.setting+"｜跨页特征："+script.continuity;
   state.images=Array(script.panels.length).fill(null);
+  state.audios=Array(script.panels.length).fill(null);
   cards=script.panels.map((p,i)=>{const c=addCard(i); const voices=Object.fromEntries(script.characters.map(actor=>[actor.name,actor.voice_id]));
     const spoken=p.lines.map(l=>l.speaker+"（"+voices[l.speaker]+"）："+l.text);
     if(p.narration?.trim()) spoken.unshift("旁白："+p.narration.trim());
-    c.script.textContent=p.action+"\n\n"+(spoken.length ? spoken.join("\n") : "这一格是静默画面。");
-    c.states.textContent="开始状态："+p.state_before+"\n结束状态："+p.state_after; c.prompt.textContent=script.image_prompts[i]; addChecklist(c,p.visual_checks); bindCard(c,i); return c;});
+    c.card.querySelector("h2").textContent="第 "+(i+1)+" 页 · "+p.beat;
+    c.script.textContent=p.action+"\n\n"+(spoken.length ? spoken.join("\n") : "这一页是静默画面。");
+    c.states.textContent="出场角色："+(p.visible_characters.join("、")||"无")+"\n开始状态："+p.state_before+"\n结束状态："+p.state_after; c.prompt.textContent=script.image_prompts[i]; addChecklist(c,p.visual_checks); bindCard(c,i); return c;});
   showPage(0);
   notice($("story-status"),"已规划 "+script.panels.length+" 格，已完成文本审稿。生图前可逐格查看完整提示词和验收项。");
   $("result").scrollIntoView({block:"start",behavior:"smooth"});
@@ -213,16 +226,73 @@ function addChecklist(card, checks){
     notice(card.status,"修改要求已整理。可以更新提示词预览，再决定是否重画。");
   };
 }
-function showPage(index){
+function stopAudio(){
+  for(const card of cards){card.audio.pause();card.audio.currentTime=0;}
+  const player=$("reader-audio"); player.pause(); player.currentTime=0;
+}
+function renderReader(index){
+  const panel=state.story.panels[index], picture=cards[index].frame.querySelector("img");
+  $("reader-title").textContent=state.story.title;
+  document.querySelector(".reader-kicker").textContent="第 "+(index+1)+" 页 · "+panel.beat;
+  $("reader-image").src=picture?.src || "";
+  $("reader-image").alt="第 "+(index+1)+" 页插画";
+  const copy=$("reader-copy"); copy.replaceChildren();
+  const paragraphs=[];
+  if(panel.narration?.trim()) paragraphs.push(panel.narration.trim());
+  for(const line of panel.lines) paragraphs.push(line.speaker+"：“"+line.text+"”");
+  if(!paragraphs.length) paragraphs.push("这一页是静默画面。");
+  for(const text of paragraphs){const p=document.createElement("p");p.textContent=text;copy.append(p);}
+  const audio=$("reader-audio");
+  if(cards[index].audio.src){
+    audio.src=cards[index].audio.src; audio.hidden=false;
+    notice($("reader-status"),"翻页时会自动播放本页配音。也可以使用播放器重听。");
+  }else{
+    audio.removeAttribute("src"); audio.load(); audio.hidden=true;
+    notice($("reader-status"),"本页没有配音。");
+  }
+  $("reader-number").textContent=(index+1)+" / "+cards.length;
+  $("reader-back").disabled=index===0;
+  $("reader-forward").disabled=index===cards.length-1;
+}
+function playPageAudio(){
+  const player=reader.open ? $("reader-audio") : cards[state.page].audio;
+  if(!player.src || player.hidden) return;
+  player.currentTime=0;
+  const started=player.play();
+  if(started?.catch) started.catch(()=>{
+    if(reader.open) notice($("reader-status"),"浏览器阻止了自动播放，请点播放器的播放键。",true);
+  });
+}
+function showPage(index,{autoplay=true}={}){
   if(index<0 || index>=cards.length) return;
+  stopAudio();
   state.page=index; $("pager").hidden=false;
   cards.forEach((c,i)=>c.card.hidden=i!==index);
   $("page-number").textContent=(index+1)+" / "+cards.length;
   $("back").disabled=index===0; $("forward").disabled=index===cards.length-1;
+  if(reader.open) renderReader(index);
   renderOverview();
+  if(autoplay) playPageAudio();
 }
 $("back").onclick=()=>showPage(state.page-1);
 $("forward").onclick=()=>showPage(state.page+1);
+$("reader-back").onclick=()=>showPage(state.page-1);
+$("reader-forward").onclick=()=>showPage(state.page+1);
+$("reader-close").onclick=()=>reader.close();
+reader.addEventListener("close",stopAudio);
+reader.addEventListener("keydown",event=>{
+  if(event.target.tagName==="AUDIO") return;
+  if(event.key==="ArrowLeft" || event.key==="ArrowRight"){
+    event.preventDefault();
+    showPage(state.page+(event.key==="ArrowRight" ? 1 : -1));
+  }
+});
+function openReader(){
+  if(!bookReady()) return;
+  if(!reader.open) reader.showModal();
+  showPage(state.page);
+}
+$("open-reader").onclick=openReader;
 async function renderPanel(card,i){
     const form=new FormData(); form.append("story",JSON.stringify(state.story));
     form.append("revision",card.edit.value);
@@ -235,6 +305,15 @@ async function renderPanel(card,i){
     card.checks.forEach(check=>{check.select.value="pending";}); card.prepare.hidden=true; renderOverview();
     notice(card.status,"插画已更新。");
 }
+async function renderAudio(card,i){
+    const blob=await (await call("narrate/"+i,{story:state.story})).blob();
+    card.audio.pause();
+    if(card.audio.src) URL.revokeObjectURL(card.audio.src);
+    card.audio.src=URL.createObjectURL(blob);
+    card.audio.hidden=false;
+    state.audios[i]=blob;
+    notice(card.status,"本页配音已生成。");
+}
 function bindCard(card,i){
   card.edit.addEventListener("input",()=>{
     card.prompt.textContent=card.edit.value.trim() ? "画面调整尚未预览，请点击「更新提示词预览」。" : state.story.image_prompts[i];
@@ -245,21 +324,27 @@ function bindCard(card,i){
   });
   card.draw.onclick=()=>work(card.status,"正在生成第 "+(i+1)+" 格插画…",()=>renderPanel(card,i));
   card.voice.onclick=()=>work(card.status,"正在合成旁白与角色对白…",async()=>{
-    const blob=await (await call("narrate/"+i,{story:state.story})).blob();
-    if(card.audio.src) URL.revokeObjectURL(card.audio.src);
-    card.audio.src=URL.createObjectURL(blob); card.audio.hidden=false; notice(card.status,"本格音频可试听。");
+    await renderAudio(card,i);
+    if(state.page===i) playPageAudio();
   });
 }
-$("generate-all").onclick=()=>work($("story-status"),"正在逐格生成…",async()=>{
+$("generate-all").onclick=()=>work($("story-status"),"正在生成整本有声绘本…",async()=>{
   for(const [i,card] of cards.entries()){
-    if(state.images[i]) continue;
-    showPage(i);
-    notice(card.status,"正在生成第 "+(i+1)+" 格插画…");
-    try{await renderPanel(card,i);}
-    catch(error){notice(card.status,error.message,true);throw error;}
+    showPage(i,{autoplay:false});
+    if(!state.images[i]){
+      notice($("story-status"),"第 "+(i+1)+" / "+cards.length+" 页：正在生成插画…");
+      try{await renderPanel(card,i);}
+      catch(error){notice(card.status,error.message,true);throw new Error("第 "+(i+1)+" 页插画失败："+error.message+" 已完成的页面会保留，可点击继续生成。");}
+    }
+    if(hasSpeech(state.story.panels[i]) && !state.audios[i]){
+      notice($("story-status"),"第 "+(i+1)+" / "+cards.length+" 页：正在合成配音…");
+      try{await renderAudio(card,i);}
+      catch(error){notice(card.status,error.message,true);throw new Error("第 "+(i+1)+" 页配音失败："+error.message+" 已完成的页面会保留，可点击继续生成。");}
+    }
   }
-  showPage(0);
-  notice($("story-status"),"所有插画已生成，可以翻页查看。");
+  showPage(0,{autoplay:false});
+  notice($("story-status"),"整本有声绘本已生成。点击“翻页阅读”即可逐页观看和收听。");
+  openReader();
 });
 $("download").onclick=()=>work($("story-status"),"正在准备合图…",async()=>{
   const imgs=await Promise.all(state.images.map(createImageBitmap));

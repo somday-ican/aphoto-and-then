@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>漫画导演</title><link rel="stylesheet" href="/assets/style.css?v=visual-review-v1"><script defer src="/assets/studio.js?v=visual-review-v1"></script></head>
+<title>漫画导演</title><link rel="stylesheet" href="/assets/style.css?v=storybook-v2"><script defer src="/assets/studio.js?v=storybook-v2"></script></head>
 <body><main>
 <header class="hero"><div><h1>漫画导演</h1><p>选参考图，把角色的故事画出来，再听听他们怎么说。</p></div><a href="#result">看分镜 <span aria-hidden="true">↓</span></a></header>
 <div class="workspace">
@@ -13,9 +13,17 @@
 <textarea id="request" rows="5" maxlength="2000" placeholder="例如：苹果和香蕉在窗边的桌上想拍张合照，最后把身上的小斑点变成了彩绘。"></textarea>
 <div class="row media"><button id="record">录音</button><label class="button" for="voice-file">上传 WAV</label><input id="voice-file" type="file" accept=".wav,audio/wav" hidden></div>
 <div class="row choices"><div><label for="style">画风 <small>可自行描述</small></label><textarea id="style" rows="2" maxlength="600"></textarea></div><div><label for="voice">配音 <small>可写角色或音色偏好</small></label><textarea id="voice" rows="2" maxlength="600"></textarea></div></div>
-<button id="plan" class="primary wide">规划故事与分镜</button><p id="story-status" class="help" aria-live="polite">写下角色、场景和大概会发生的事，DeepSeek 会补全故事，再安排分镜、旁白和对白。</p></section>
+<button id="plan" class="primary wide">规划故事与分镜</button><p id="story-status" class="help" aria-live="polite">写下角色、场景和大概会发生的事，模型会补全故事，再安排分镜、旁白和对白。</p></section>
 </div>
-<section id="result" class="results"><div class="result-head"><div><h2 id="story-title">故事与分镜</h2><p id="synopsis"></p><p id="continuity" class="help">规划完成后，可以逐格查看动作、提示词和对白。</p></div><div class="row"><button id="generate-all" class="primary" disabled>生成剩余插画</button><button id="download" disabled>下载合图</button></div></div>
+<section id="result" class="results"><div class="result-head"><div><h2 id="story-title">故事与分镜</h2><p id="synopsis"></p><p id="continuity" class="help">规划完成后，可以逐格查看动作、提示词和对白。</p></div><div class="row"><button id="generate-all" class="primary" disabled>生成整本绘本</button><button id="open-reader" disabled>翻页阅读</button><button id="download" disabled>下载合图</button></div></div>
 <section id="overview" class="card" aria-labelledby="overview-title" hidden><h2 id="overview-title">分镜总览</h2><p class="help">点任意格查看插画和逐项验收结果。</p><div id="overview-cards"></div></section>
 <nav id="pager" aria-label="漫画翻页" hidden><button id="back">← 上一格</button><span id="page-number" aria-live="polite"></span><button id="forward">下一格 →</button></nav><div id="panels"></div></section>
-</main></body></html>
+</main>
+<dialog id="reader" aria-labelledby="reader-title">
+  <div class="reader-shell">
+    <header class="reader-head"><div><p class="reader-kicker">有声绘本</p><h2 id="reader-title"></h2></div><button id="reader-close" aria-label="关闭绘本">关闭 ×</button></header>
+    <div class="reader-page"><img id="reader-image" alt="当前页插画"><div class="reader-text"><div id="reader-copy"></div><audio id="reader-audio" controls preload="metadata"></audio><p id="reader-status" class="help" aria-live="polite"></p></div></div>
+    <nav class="reader-nav" aria-label="绘本翻页"><button id="reader-back">← 上一页</button><span id="reader-number" aria-live="polite"></span><button id="reader-forward" class="primary">下一页 →</button></nav>
+  </div>
+</dialog>
+</body></html>

@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parent
 app = FastAPI(title="漫画导演")
 app.mount("/assets", StaticFiles(directory=ROOT / "web"), name="assets")
 MAX_UPLOAD = 8 * 1024 * 1024
-STUDIO_VERSION = "visual-review-v1"
+STUDIO_VERSION = "story-arc-v2"
 
 
 @app.get("/")
@@ -101,7 +101,7 @@ def illustrate(index: int, story: str = Form(...),
     service = Services()
     if len(photo or []) > 4:
         raise HTTPException(400, "最多提供 4 张参考图。")
-    originals = [normalized(upload) for upload in photo or []] if service.image_mode == "reference" else []
+    originals = [normalized(upload) for upload in photo or []] if service.image_mode in ("reference", "auto") else []
     if service.image_mode == "reference" and not originals:
         raise ComicError("参考图模式需要原照片。")
     last = normalized(previous)
