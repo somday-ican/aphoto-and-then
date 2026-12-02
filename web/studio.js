@@ -11,11 +11,11 @@ const bookReady = () => Boolean(state.story && state.images.length === state.sto
 function addCard(index){
   const card = document.createElement("article");
   card.className = "card";
-  card.innerHTML = '<h2>第 '+(index+1)+' 页</h2><div class="frame">等待生成插画</div><p class="script"></p><details><summary>查看动作衔接与完整生图提示词</summary><p class="states script"></p><p class="prompt script"></p><button class="preview-prompt">更新提示词预览</button></details><section class="panel-review"><h3>成图验收</h3><div class="checklist"></div><button class="prepare-fixes" hidden>将未通过项填入画面调整</button></section><details class="adjustment"><summary>调整这页的画面</summary><textarea aria-label="画面调整" rows="2" maxlength="500" placeholder="例如：背景改成下雨"></textarea></details><div class="row"><button class="primary draw" disabled>生成这页插画</button><button class="voice" disabled>生成这页配音</button></div><p class="help" aria-live="polite"></p><audio controls hidden></audio>';
+  card.innerHTML = '<h2>第 '+(index+1)+' 页</h2><div class="frame">等待生成插画</div><p class="script"></p><details><summary>查看动作衔接与完整生图提示词</summary><p class="states script"></p><label>本格画面描述 <small>可直接编辑，重画实时生效</small></label><textarea class="panel-prompt-edit" rows="3" maxlength="1000"></textarea><p class="prompt script"></p><button class="preview-prompt">融合调整并更新提示词预览</button></details><section class="panel-review"><h3>成图验收</h3><div class="checklist"></div><button class="prepare-fixes" hidden>将未通过项填入画面调整</button></section><details class="adjustment"><summary>调整这页的画面</summary><textarea aria-label="画面调整" rows="2" maxlength="500" placeholder="例如：把书包改成天蓝色，背景改成下雨的公园"></textarea><label class="edit-mode-toggle" hidden><input type="checkbox" class="edit-current" checked><span>基于当前插画局部修改（保留主角外形与画风，仅改调整项；取消勾选则融合提示词后重新构图）</span></label></details><div class="row"><button class="primary draw" disabled>生成这页插画</button><button class="voice" disabled>生成这页配音</button></div><p class="help" aria-live="polite"></p><audio controls hidden></audio>';
   $("panels").append(card);
   const get = query => card.querySelector(query);
-  return {card, frame:get(".frame"), script:get(".script"), prompt:get(".prompt"), states:get(".states"), preview:get(".preview-prompt"), edit:get("textarea"), draw:get(".draw"),
-          voice:get(".voice"), status:get(".help"), audio:get("audio"), checklist:get(".checklist"), adjustment:get(".adjustment"), prepare:get(".prepare-fixes"), checks:[]};
+  return {card, frame:get(".frame"), script:get(".script"), prompt:get(".prompt"), promptEdit:get(".panel-prompt-edit"), states:get(".states"), preview:get(".preview-prompt"), edit:get(".adjustment textarea"), editModeWrap:get(".edit-mode-toggle"), editCurrent:get(".edit-current"), draw:get(".draw"),
+          voice:get(".voice"), status:get(".help"), audio:get("audio"), checklist:get(".checklist"), adjustment:get(".adjustment"), prepare:get(".prepare-fixes"), checks:[], revisionApplied:false};
 }
 const controls = ["upload","capture","detect","plan","voice-file","record","style","voice"];
 function buttons(){
@@ -23,7 +23,7 @@ function buttons(){
   $("detect").disabled ||= !state.references.length;
   $("plan").disabled ||= !backendReady;
   if($("remove-reference")) $("remove-reference").disabled=state.busy;
-  cards.forEach((c,i) => { c.draw.disabled = state.busy || !state.story; c.voice.disabled = c.draw.disabled || (!state.story?.panels[i].narration?.trim() && !state.story?.panels[i].lines.length); c.preview.disabled=c.draw.disabled; c.edit.disabled=state.busy; c.prepare.disabled=state.busy; c.checks.forEach(check=>{check.select.disabled=state.busy || !state.images[i];}); });
+  cards.forEach((c,i) => { c.draw.disabled = state.busy || !state.story; c.voice.disabled = c.draw.disabled || (!state.story?.panels[i].narration?.trim() && !state.story?.panels[i].lines.length); c.preview.disabled=c.draw.disabled; c.edit.disabled=state.busy; c.promptEdit.disabled=state.busy || !state.story; c.editCurrent.disabled=state.busy || !state.images[i]; c.editModeWrap.hidden=!state.images[i]; c.prepare.disabled=state.busy; c.checks.forEach(check=>{check.select.disabled=state.busy || !state.images[i];}); });
   $("download").disabled = state.busy || !state.images.length || state.images.some(image => !image);
   $("generate-all").disabled = state.busy || !state.story || bookReady();
   $("generate-all").textContent = bookReady() ? "整本绘本已生成" :
@@ -74,7 +74,7 @@ function overlay(){
     const [x1,y1,x2,y2]=item.box, box=document.createElement("div"), label=document.createElement("span");
     box.className="bbox"; box.style.left=l+x1*w+"px"; box.style.top=t+y1*h+"px";
     box.style.width=(x2-x1)*w+"px"; box.style.height=(y2-y1)*h+"px";
-    label.textContent=item.confidence == null ? "前景区域" : item.label+" "+Math.round(item.confidence*100)+"%"; box.append(label); target.append(box);
+    label.textContent=item.confidence == null ? (item.label || "前景区域") : item.label+" "+Math.round(item.confidence*100)+"%"; box.append(label); target.append(box);
   });
 }
 new ResizeObserver(overlay).observe($("preview"));
@@ -123,22 +123,25 @@ for(const id of ["upload","capture"]) $(id).addEventListener("change",event=>{
   showReference(first); resetDraft(); buttons();
   notice($("vision-status"),"已添加 "+incoming.length+" 张图，可以识别或直接补写角色观察。");
 });
-$("detect").onclick=()=>work($("vision-status"),"正在本机提取各张参考图的特征…",async()=>{
+$("detect").onclick=()=>work($("vision-status"),"正在识别参考图主体与外观细节…",async()=>{
   const pending=state.references.filter(ref=>!ref.result);
   if(!pending.length){notice($("vision-status"),"这些图已经分析过，可直接修正下方角色观察。");return;}
   const notes=[], failed=[];
+  let hybridCount=0;
   for(const ref of pending){
     const index=state.references.indexOf(ref)+1;
     const form=new FormData(); form.append("photo",ref.file);
     try{
       ref.result=await (await call("analyze",form)).json();
+      if(ref.result.vision_source==="hybrid") hybridCount++;
       notes.push("图 "+index+"："+ref.result.description);
     }catch(error){failed.push("图 "+index+"："+error.message);}
   }
   const current=$("observation").value.trim();
   $("observation").value=[current,...notes].filter(Boolean).join("\n\n");
   overlay();
-  notice($("vision-status"),failed.length ? failed.join("；") : "已提取外观特征。请按图号补充角色姓名、服装或配饰。",Boolean(failed.length));
+  const okMsg=hybridCount ? "已通过视觉大模型与本地几何分析识别主体和随身物品，请核对或补充细节。" : "已提取本地外观特征。请按图号补充角色姓名、服装或配饰。";
+  notice($("vision-status"),failed.length ? failed.join("；") : okMsg,Boolean(failed.length));
 });
 $("plan").onclick=()=>work($("story-status"),"正在扩写故事、设计有声分镜并审稿…",async()=>{
   const observation=$("observation").value.trim(), request=$("request").value.trim();
@@ -160,7 +163,7 @@ $("plan").onclick=()=>work($("story-status"),"正在扩写故事、设计有声�
     if(p.narration?.trim()) spoken.unshift("旁白："+p.narration.trim());
     c.card.querySelector("h2").textContent="第 "+(i+1)+" 页 · "+p.beat;
     c.script.textContent=p.action+"\n\n"+(spoken.length ? spoken.join("\n") : "这一页是静默画面。");
-    c.states.textContent="出场角色："+(p.visible_characters.join("、")||"无")+"\n开始状态："+p.state_before+"\n结束状态："+p.state_after; c.prompt.textContent=script.image_prompts[i]; addChecklist(c,p.visual_checks); bindCard(c,i); return c;});
+    c.states.textContent="出场角色："+(p.visible_characters.join("、")||"无")+"\n开始状态："+p.state_before+"\n结束状态："+p.state_after; c.promptEdit.value=p.prompt; c.prompt.textContent=script.image_prompts[i]; addChecklist(c,p.visual_checks); bindCard(c,i); return c;});
   showPage(0);
   notice($("story-status"),"已规划 "+script.panels.length+" 格，已完成文本审稿。生图前可逐格查看完整提示词和验收项。");
   $("result").scrollIntoView({block:"start",behavior:"smooth"});
@@ -211,9 +214,9 @@ function addChecklist(card, checks){
   });
   card.prepare.onclick=()=>{
     const selected=card.checks.filter(check=>check.select.value==="fix");
-    const instruction="请修正以下验收项，其余已符合要求的内容请尽量保留：\n"+selected.map(check=>"• "+check.text).join("\n");
+    const instruction="必须满足："+selected.map(check=>check.text).join("；");
     if(!card.edit.value.includes(instruction)){
-      const updated=[card.edit.value.trim(),instruction].filter(Boolean).join("\n");
+      const updated=[card.edit.value.trim(),instruction].filter(Boolean).join("；");
       if(updated.length>card.edit.maxLength){
         notice(card.status,"调整已接近字数上限，请先精简原有文字。",true);
         return;
@@ -223,7 +226,7 @@ function addChecklist(card, checks){
     }
     card.adjustment.open=true;
     card.edit.focus();
-    notice(card.status,"修改要求已整理。可以更新提示词预览，再决定是否重画。");
+    notice(card.status,"修改要求已整理。可直接重画（支持基于当前图局部修改或融合重写提示词）。");
   };
 }
 function stopAudio(){
@@ -293,17 +296,49 @@ function openReader(){
   showPage(state.page);
 }
 $("open-reader").onclick=openReader;
+function panelRefContext(card,i){
+    const adjustment=card.edit.value.trim();
+    const hasOriginals=state.references.length>0;
+    const hasAnchor=!hasOriginals && i>0 && Boolean(state.images[0] || state.images[i-1]);
+    const useLocalEdit=Boolean(state.images[i] && adjustment && card.editCurrent.checked);
+    const refCount=useLocalEdit ? (hasOriginals ? 1 : 0) : Math.min(state.references.length, 3);
+    return {adjustment, hasAnchor, useLocalEdit, refCount};
+}
 async function renderPanel(card,i){
+    const editedPrompt=card.promptEdit.value.trim();
+    if(editedPrompt) state.story.panels[i].prompt=editedPrompt;
+    const isRedraw=Boolean(state.images[i]);
+    const {adjustment, hasAnchor, useLocalEdit, refCount}=panelRefContext(card,i);
+    if(adjustment && !useLocalEdit && !card.revisionApplied){
+      notice(card.status,"正在融合画面调整并消除提示词冲突…");
+      try{
+        const revised=await (await call("revise-prompt/"+i,{
+          story:state.story, revision:adjustment, reference_count:refCount, has_style_anchor:hasAnchor, edit_current:false,
+        })).json();
+        state.story.panels[i].prompt=revised.panel_prompt;
+        card.promptEdit.value=revised.panel_prompt;
+        card.prompt.textContent=revised.prompt;
+        card.revisionApplied=true;
+      }catch{}
+    }
     const form=new FormData(); form.append("story",JSON.stringify(state.story));
-    form.append("revision",card.edit.value);
+    form.append("revision",useLocalEdit ? adjustment : (card.revisionApplied ? "" : adjustment));
+    form.append("edit_mode",useLocalEdit ? "edit" : "generate");
+    if(isRedraw) form.append("seed",String(Math.floor(Math.random()*1900000000)+1));
     for(const ref of state.references) form.append("photo",ref.file);
-    if(i>0 && state.images[i-1]) form.append("previous",state.images[i-1],"previous.png");
+    if(useLocalEdit){
+      form.append("current",state.images[i],"current.png");
+    }else if(i>0){
+      if(state.images[0]) form.append("anchor",state.images[0],"anchor.png");
+      if(state.images[i-1]) form.append("previous",state.images[i-1],"previous.png");
+    }
     const blob=await (await call("illustrate/"+i,form)).blob();
     const previous=card.frame.querySelector("img"); if(previous) URL.revokeObjectURL(previous.src);
     const img=new Image(); img.alt="第 "+(i+1)+" 格插画"; img.src=URL.createObjectURL(blob);
     state.images[i]=blob; card.frame.replaceChildren(img); card.draw.textContent="重画这格";
+    card.editModeWrap.hidden=false; card.revisionApplied=false;
     card.checks.forEach(check=>{check.select.value="pending";}); card.prepare.hidden=true; renderOverview();
-    notice(card.status,"插画已更新。");
+    notice(card.status,useLocalEdit ? "已基于当前插画完成局部修改。" : "插画已更新。");
 }
 async function renderAudio(card,i){
     const blob=await (await call("narrate/"+i,{story:state.story})).blob();
@@ -315,12 +350,37 @@ async function renderAudio(card,i){
     notice(card.status,"本页配音已生成。");
 }
 function bindCard(card,i){
+  card.promptEdit.addEventListener("input",()=>{
+    if(card.promptEdit.value.trim()) state.story.panels[i].prompt=card.promptEdit.value.trim();
+    card.prompt.textContent="本格描述已改动，可点击「融合调整并更新提示词预览」查看完整提示词。";
+  });
   card.edit.addEventListener("input",()=>{
-    card.prompt.textContent=card.edit.value.trim() ? "画面调整尚未预览，请点击「更新提示词预览」。" : state.story.image_prompts[i];
+    card.revisionApplied=false;
+    card.prompt.textContent=card.edit.value.trim() ? "画面调整尚未预览，请点击「融合调整并更新提示词预览」或直接重画。" : state.story.image_prompts[i];
+  });
+  card.editCurrent.addEventListener("change",()=>{
+    if(card.edit.value.trim()) card.prompt.textContent="修改方式已切换，请点击「融合调整并更新提示词预览」查看实际提示词。";
   });
   card.preview.onclick=()=>work(card.status,"正在整理完整提示词…",async()=>{
-    const reply=await (await call("image-prompt/"+i,{story:state.story,revision:card.edit.value})).json();
-    card.prompt.textContent=reply.prompt; notice(card.status,"已更新预览。");
+    const editedPrompt=card.promptEdit.value.trim();
+    if(editedPrompt) state.story.panels[i].prompt=editedPrompt;
+    const {adjustment, hasAnchor, useLocalEdit, refCount}=panelRefContext(card,i);
+    if(adjustment && !useLocalEdit && !card.revisionApplied){
+      const reply=await (await call("revise-prompt/"+i,{
+        story:state.story, revision:adjustment, reference_count:refCount, has_style_anchor:hasAnchor, edit_current:false,
+      })).json();
+      state.story.panels[i].prompt=reply.panel_prompt;
+      card.promptEdit.value=reply.panel_prompt;
+      card.prompt.textContent=reply.prompt;
+      card.revisionApplied=true;
+      notice(card.status,"已融合画面调整并消除冲突，下方即实际发送的完整提示词。");
+      return;
+    }
+    const reply=await (await call("image-prompt/"+i,{
+      story:state.story, revision:useLocalEdit ? adjustment : "", reference_count:refCount,
+      has_style_anchor:useLocalEdit ? false : hasAnchor, edit_current:useLocalEdit,
+    })).json();
+    card.prompt.textContent=reply.prompt; notice(card.status,"已更新实际发送给生图模型的完整提示词预览。");
   });
   card.draw.onclick=()=>work(card.status,"正在生成第 "+(i+1)+" 格插画…",()=>renderPanel(card,i));
   card.voice.onclick=()=>work(card.status,"正在合成旁白与角色对白…",async()=>{

@@ -1,13 +1,13 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>漫画导演</title><link rel="stylesheet" href="/assets/style.css?v=storybook-v4"><script defer src="/assets/studio.js?v=storybook-v4"></script></head>
+<title>漫画导演</title><link rel="stylesheet" href="/assets/style.css?v=storybook-v5"><script defer src="/assets/studio.js?v=storybook-v5"></script></head>
 <body><main>
 <header class="hero"><div><h1>漫画导演</h1><p>选参考图，把角色的故事画出来，再听听他们怎么说。</p></div><a href="#result">看分镜 <span aria-hidden="true">↓</span></a></header>
 <div class="workspace">
 <section class="card"><h2>参考图片</h2>
 <div class="preview" id="preview"><div id="placeholder">上传照片后在这里查看识别框</div><img id="photo" alt="参考照片"><div id="boxes" aria-hidden="true"></div></div>
-<div class="row media"><label class="button" for="upload">上传图片</label><input id="upload" type="file" accept="image/*" multiple hidden><label class="button" for="capture">拍照</label><input id="capture" type="file" accept="image/*" capture="environment" hidden><button id="detect" class="primary">本地识别</button></div>
-<div id="reference-list" class="row media" aria-label="参考图列表"></div><p id="vision-status" class="help" aria-live="polite">最多 4 张图。本地提取类别、配色、位置和外形。</p>
+<div class="row media"><label class="button" for="upload">上传图片</label><input id="upload" type="file" accept="image/*" multiple hidden><label class="button" for="capture">拍照</label><input id="capture" type="file" accept="image/*" capture="environment" hidden><button id="detect" class="primary">智能识别</button></div>
+<div id="reference-list" class="row media" aria-label="参考图列表"></div><p id="vision-status" class="help" aria-live="polite">最多 4 张图。结合视觉大模型与本地检测提取角色、配色和随身物品（离线自动降级）。</p>
 <label for="observation">角色观察 <small>选填，可补写细节</small></label><textarea id="observation" rows="4" maxlength="6000" placeholder="例如：图 1 是戴蓝帽的角色，图 2 是背红书包的角色。"></textarea></section>
 <section class="card"><h2>故事灵感</h2><label for="request">一句话就能开始</label>
 <textarea id="request" rows="5" maxlength="2000" placeholder="例如：苹果和香蕉在窗边的桌上想拍张合照，最后把身上的小斑点变成了彩绘。"></textarea>

@@ -66,8 +66,10 @@ class ComicTests(unittest.TestCase):
             return httpx.Response(200, json={"text": "水果互相画画"})
         buf = BytesIO()
         IMAGE.save(buf, "PNG")
-        if request.url.path.endswith("/images/generations") and json.loads(request.content)["model"] == "Kwai-Kolors/Kolors":
-            return httpx.Response(200, json={"images": [{"b64_json": base64.b64encode(buf.getvalue()).decode()}]})
+        if request.url.path.endswith("/images/generations"):
+            model = json.loads(request.content)["model"]
+            if model in ("Kwai-Kolors/Kolors", "Qwen/Qwen-Image", "Qwen/Qwen-Image-Edit-2509", "Qwen/Qwen-Image-Edit"):
+                return httpx.Response(200, json={"images": [{"b64_json": base64.b64encode(buf.getvalue()).decode()}]})
         return httpx.Response(200, json={"data": [{"b64_json": base64.b64encode(buf.getvalue()).decode()}]})
 
     def test_planner_sends_text_observations_only(self):
@@ -85,8 +87,10 @@ class ComicTests(unittest.TestCase):
 
     def test_local_analysis_route_without_network(self):
         from app import app
-        fake = {"objects": [], "description": ""}
-        with patch("app.detect", return_value=fake) as detect, patch("app.Services", side_effect=AssertionError):
+        fake = {"objects": [], "description": "", "vision_source": "local"}
+        with patch.dict("os.environ", {"VISION_PROVIDER": "local"}), \
+             patch("app.detect", return_value=fake) as detect, \
+             patch("app.Services", side_effect=AssertionError):
             result = TestClient(app).post("/api/analyze", files={"photo": ("photo.jpg", image_bytes(IMAGE), "image/jpeg")})
         self.assertEqual(result.status_code, 200)
         self.assertIn("手写", result.json()["message"])
@@ -194,7 +198,7 @@ class ComicTests(unittest.TestCase):
         self.assertEqual(data["model"], "gpt-image-2")
         self.assertIn("彩铅", data["prompt"])
         self.assertIn("窗边的木桌", data["prompt"])
-        self.assertIn("苹果始终为红色", data["prompt"])
+        self.assertIn("苹果：红色", data["prompt"])
         self.assertIn("背景有雨", data["prompt"])
         self.assertEqual(panel.size, IMAGE.size)
 
@@ -235,7 +239,8 @@ class ComicTests(unittest.TestCase):
         self.assertEqual(self.requests[0].headers["authorization"], "Bearer school-test")
 
     def test_siliconflow_kolors_image_prompt_mode(self):
-        service = Services(self.client, {"SILICONFLOW_API_KEY": "sf-test"})
+        service = Services(self.client, {"SILICONFLOW_API_KEY": "sf-test",
+                                         "IMAGE_MODEL": "Kwai-Kolors/Kolors", "IMAGE_MODE": "prompt"})
         picture = service.illustrate(Story.model_validate(SCRIPT), 0, [image_bytes(IMAGE)], previous=IMAGE)
         self.assertEqual(picture.size, IMAGE.size)
         request = self.requests[0]
@@ -243,13 +248,120 @@ class ComicTests(unittest.TestCase):
         payload = json.loads(request.content)
         self.assertEqual(payload["model"], "Kwai-Kolors/Kolors")
         self.assertEqual(payload["image_size"], "1024x1024")
+        self.assertIn("negative_prompt", payload)
+        self.assertIn("seed", payload)
         self.assertNotIn("image", payload)
 
-    def test_siliconflow_reference_mode_uses_previous_page(self):
-        service = Services(self.client, {"SILICONFLOW_API_KEY": "sf-test", "IMAGE_MODE": "reference"})
-        service.illustrate(Story.model_validate(SCRIPT), 1, [image_bytes(IMAGE)], previous=IMAGE)
+    def test_siliconflow_reference_mode_locks_original_without_copying_prev_scene(self):
+        service = Services(self.client, {"SILICONFLOW_API_KEY": "sf-test"})
+        service.illustrate(Story.model_validate(SCRIPT), 1, [image_bytes(IMAGE)], anchor=IMAGE)
         payload = json.loads(self.requests[0].content)
+        self.assertEqual(payload["model"], "Qwen/Qwen-Image-Edit-2509")
+        self.assertNotIn("image_size", payload)
+        self.assertEqual(payload["cfg"], 4.0)
         self.assertTrue(payload["image"].startswith("data:image/jpeg;base64,"))
+        self.assertNotIn("image2", payload)
+        self.assertIn("严格保持图1中主角", payload["prompt"])
+
+    def test_siliconflow_text_only_followup_uses_style_anchor(self):
+        service = Services(self.client, {"SILICONFLOW_API_KEY": "sf-test"})
+        service.illustrate(Story.model_validate(SCRIPT), 1, [], anchor=IMAGE)
+        payload = json.loads(self.requests[0].content)
+        self.assertEqual(payload["model"], "Qwen/Qwen-Image-Edit-2509")
+        self.assertTrue(payload["image"].startswith("data:image/jpeg;base64,"))
+        self.assertIn("不要照搬图1的姿势和构图", payload["prompt"])
+
+    def test_siliconflow_local_edit_mode_uses_current_and_original(self):
+        service = Services(self.client, {"SILICONFLOW_API_KEY": "sf-test"})
+        service.illustrate(Story.model_validate(SCRIPT), 1, [image_bytes(IMAGE)],
+                           revision="把书包改成天蓝色", current=IMAGE, edit_mode="edit")
+        payload = json.loads(self.requests[0].content)
+        self.assertEqual(payload["model"], "Qwen/Qwen-Image-Edit-2509")
+        self.assertTrue(payload["image"].startswith("data:image/jpeg;base64,"))
+        self.assertTrue(payload["image2"].startswith("data:image/jpeg;base64,"))
+        self.assertIn("请直接修改图1中的画面", payload["prompt"])
+        self.assertIn("把书包改成天蓝色", payload["prompt"])
+
+    def test_siliconflow_qwen_image_text_only_mode(self):
+        service = Services(self.client, {"SILICONFLOW_API_KEY": "sf-test"})
+        service.illustrate(Story.model_validate(SCRIPT), 0, [])
+        payload = json.loads(self.requests[0].content)
+        self.assertEqual(payload["model"], "Qwen/Qwen-Image")
+        self.assertEqual(payload["image_size"], "1472x1140")
+        self.assertEqual(payload["cfg"], 4.0)
+        self.assertNotIn("image", payload)
+
+    def test_low_confidence_sketch_box_is_filtered_locally(self):
+        from vision import detect, palette
+        import numpy as np
+        picture = Image.new("RGB", (200, 160), "white")
+        draw = ImageDraw.Draw(picture)
+        draw.rectangle((50, 40, 150, 120), outline="#1d4ed8", width=4)
+        draw.ellipse((65, 55, 105, 95), fill="#8b4513")
+        draw.rectangle((105, 55, 140, 95), fill="#1aa3e8")
+        self.assertIn("棕", palette(np.asarray(Image.new("RGB", (12, 12), "#8b4513")), None))
+        model = SimpleNamespace(
+            predict=lambda *args, **kwargs: [SimpleNamespace(
+                names={77: "teddy bear"},
+                boxes=SimpleNamespace(
+                    xyxy=np.array([[48, 38, 152, 122]]),
+                    cls=np.array([77]),
+                    conf=np.array([0.36]),
+                ),
+            )]
+        )
+        with patch("vision.load_model", return_value=model):
+            result = detect(image_bytes(picture))
+        self.assertEqual(len(result["objects"]), 1)
+        self.assertIsNone(result["objects"][0]["confidence"])
+        self.assertNotIn("玩偶", result["description"])
+        self.assertIn("棕", result["objects"][0]["color"])
+        self.assertIn("蓝", result["objects"][0]["color"])
+
+    def test_vlm_hybrid_analysis_merges_and_falls_back(self):
+        from app import app
+        local = {
+            "objects": [{"label": "前景区域（类别待补充）", "confidence": None, "color": "浅白、蓝、棕",
+                         "shape": "横向较宽，宽高比约 1.4:1", "coverage": 30, "position": "中",
+                         "box": [0.2, 0.2, 0.8, 0.8]}],
+            "description": "前景区域", "vision_source": "local",
+        }
+        vlm_payload = {
+            "image_type": "儿童手绘简笔画",
+            "summary": "一只白色带棕色斑点的小狗，背着天蓝色双肩书包。",
+            "subjects": [{"name": "小狗", "appearance": "白色短毛，右眼和左耳有棕色大斑块",
+                          "accessories": ["天蓝色双肩书包"], "position": "中"}],
+            "scene": "白纸背景",
+        }
+        vlm_service = SimpleNamespace(vision_provider="auto", describe_image=lambda raw: vlm_payload)
+        with patch.dict("os.environ", {"VISION_PROVIDER": "auto"}), \
+             patch("app.detect", return_value=local), \
+             patch("app.Services", return_value=vlm_service):
+            res = TestClient(app).post("/api/analyze", files={"photo": ("dog.jpg", image_bytes(IMAGE), "image/jpeg")})
+        self.assertEqual(res.status_code, 200)
+        body = res.json()
+        self.assertEqual(body["vision_source"], "hybrid")
+        self.assertEqual(body["objects"][0]["label"], "小狗（天蓝色双肩书包）")
+        self.assertIn("天蓝色双肩书包", body["description"])
+
+        failing = SimpleNamespace(vision_provider="auto", describe_image=lambda raw: (_ for _ in ()).throw(ComicError("超时")))
+        with patch.dict("os.environ", {"VISION_PROVIDER": "auto"}), \
+             patch("app.detect", return_value=local), \
+             patch("app.Services", return_value=failing):
+            res_fb = TestClient(app).post("/api/analyze", files={"photo": ("dog.jpg", image_bytes(IMAGE), "image/jpeg")})
+        self.assertEqual(res_fb.status_code, 200)
+        self.assertEqual(res_fb.json()["vision_source"], "local")
+        self.assertIn("回退为本地识别", res_fb.json()["message"])
+
+    def test_revise_prompt_route_rewrites_conflicting_prompt(self):
+        from app import app
+        service = Services(self.client, self.settings)
+        with patch("app.Services", return_value=service), \
+             patch.object(service, "deepseek", return_value={"prompt": "中景，果盘右边下着细雨，香蕉给苹果画橙花"}):
+            res = TestClient(app).post("/api/revise-prompt/1", json={"story": SCRIPT, "revision": "改成下雨天"})
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json()["panel_prompt"], "中景，果盘右边下着细雨，香蕉给苹果画橙花")
+        self.assertIn("下着细雨", res.json()["prompt"])
 
     def test_free_edge_voice_and_siliconflow_asr(self):
         import numpy as np

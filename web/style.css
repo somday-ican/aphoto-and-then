@@ -14,6 +14,9 @@
 .check-row span{min-width:0;overflow-wrap:anywhere}
 .check-row select{width:104px;flex:none;padding:5px 8px}
 .prepare-fixes{margin-top:7px}
+.edit-mode-toggle{display:flex!important;align-items:flex-start;gap:8px;margin-top:8px;font-weight:400!important;font-size:13px;color:var(--muted);cursor:pointer}
+.edit-mode-toggle input{margin-top:3px;flex:none}
+.panel-prompt-edit{margin:6px 0 10px;font-size:14px}
 
 #reader{width:min(1100px,calc(100vw - 32px));max-width:none;max-height:calc(100vh - 32px);padding:0;border:0;border-radius:18px;background:#fffdfa;color:var(--ink);box-shadow:0 20px 70px #231b2d66}
 #reader::backdrop{background:#211a2ccc}

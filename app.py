@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 import uvicorn
 
 from pipeline import ComicError, DEFAULT_STYLE, DEFAULT_VOICE, Services, Story, image_bytes, image_prompt
-from vision import detect
+from vision import detect, merge_vlm_result
 
 ROOT = Path(__file__).resolve().parent
 app = FastAPI(title="漫画导演")
@@ -53,8 +53,19 @@ async def comic_error(_, error):
 
 @app.post("/api/analyze")
 def analyze(photo: UploadFile = File(...)):
-    result = detect(normalized(photo))
-    if not result["objects"]:
+    raw = normalized(photo)
+    result = detect(raw)
+    if os.getenv("VISION_PROVIDER", "").strip().lower() != "local":
+        try:
+            service = Services()
+            if service.vision_provider != "local":
+                vlm = service.describe_image(raw)
+                if vlm:
+                    result = merge_vlm_result(result, vlm)
+                    result["message"] = "已结合视觉大模型与本地几何分析识别主体及随身物品，可直接核对或补充细节。"
+        except ComicError as error:
+            result["message"] = f"在线视觉识别暂不可用（{error}），已回退为本地识别。"
+    if not result["objects"] and result.get("vision_source") != "hybrid":
         result["message"] = "没有检测到常见物体。可以直接手写角色名称和外形。"
     return result
 
@@ -77,21 +88,55 @@ def plan(body: PlanInput):
 class PromptInput(BaseModel):
     story: Story
     revision: str = Field(default="", max_length=500)
+    reference_count: int = Field(default=0, ge=0, le=4)
+    has_style_anchor: bool = False
+    edit_current: bool = False
 
 
 @app.post("/api/image-prompt/{index}")
 def preview_image_prompt(index: int, body: PromptInput):
     if not 0 <= index < len(body.story.panels):
         raise HTTPException(400, "没有这一格分镜。")
-    return {"prompt": image_prompt(body.story, index, body.revision)}
+    return {"prompt": image_prompt(
+        body.story, index, body.revision,
+        reference_count=body.reference_count,
+        has_style_anchor=body.has_style_anchor,
+        edit_current=body.edit_current,
+    )}
+
+
+@app.post("/api/revise-prompt/{index}")
+def revise_image_prompt(index: int, body: PromptInput):
+    if not 0 <= index < len(body.story.panels):
+        raise HTTPException(400, "没有这一格分镜。")
+    rewritten = Services().revise_panel_prompt(body.story, index, body.revision)
+    panels = list(body.story.panels)
+    panels[index] = panels[index].model_copy(update={"prompt": rewritten})
+    updated = body.story.model_copy(update={"panels": panels})
+    return {
+        "panel_prompt": rewritten,
+        "prompt": image_prompt(
+            updated, index, "",
+            reference_count=body.reference_count,
+            has_style_anchor=body.has_style_anchor,
+            edit_current=False,
+        ),
+    }
 
 
 @app.post("/api/illustrate/{index}")
 def illustrate(index: int, story: str = Form(...),
-               revision: str = Form(""), photo: list[UploadFile] | None = File(None),
-               previous: UploadFile | None = File(None)):
+               revision: str = Form(""),
+               edit_mode: str = Form("generate"),
+               seed: int | None = Form(None),
+               photo: list[UploadFile] | None = File(None),
+               previous: UploadFile | None = File(None),
+               anchor: UploadFile | None = File(None),
+               current: UploadFile | None = File(None)):
     if not 0 <= index < 6 or len(revision) > 500 or len(story) > 40000:
         raise HTTPException(400, "分镜编号或描述有误。")
+    if edit_mode not in ("generate", "edit"):
+        raise HTTPException(400, "生图模式无效。")
     try:
         script = Story.model_validate_json(story)
     except ValueError:
@@ -106,7 +151,14 @@ def illustrate(index: int, story: str = Form(...),
         raise ComicError("参考图模式需要原照片。")
     last = normalized(previous)
     reference = Image.open(BytesIO(last)) if last else None
-    image = service.illustrate(script, index, originals, reference, revision)
+    anchor_raw = normalized(anchor)
+    anchor_img = Image.open(BytesIO(anchor_raw)) if anchor_raw else None
+    current_raw = normalized(current)
+    current_img = Image.open(BytesIO(current_raw)) if current_raw else None
+    image = service.illustrate(
+        script, index, originals, reference, revision,
+        anchor=anchor_img, current=current_img, edit_mode=edit_mode, seed=seed,
+    )
     result = BytesIO()
     image.save(result, "PNG")
     return Response(content=result.getvalue(), media_type="image/png")
