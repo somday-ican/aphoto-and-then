@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 import wave
+import zlib
 
 from dotenv import dotenv_values
 import httpx
@@ -19,8 +20,28 @@ ROOT = Path(__file__).resolve().parent
 HTTP = httpx.Client(timeout=httpx.Timeout(150, connect=10))
 DEFAULT_STYLE = "温暖的手绘水彩绘本，淡淡的纸纹和柔和轮廓，角色表情清楚。"
 DEFAULT_VOICE = "温暖自然的中文有声绘本。每格用一句旁白交代动机、情节变化或转场，角色需要开口时再配对白。"
+NEGATIVE_PROMPT = "文字, 字幕, 对话气泡, 水印, 签名, 多格漫画, 分屏, 拼贴, 畸形肢体, 多余四肢, 多余角色, 低质量, 模糊"
 DIRECTOR_PROMPT = (ROOT / "prompts" / "director.md").read_text(encoding="utf-8")
 REVIEWER_PROMPT = (ROOT / "prompts" / "reviewer.md").read_text(encoding="utf-8")
+VLM_SYSTEM_PROMPT = (
+    "你是儿童绘本创作助手的视觉识别模块。请仔细观察用户上传的图片（可能是儿童白纸手绘草图、玩具摆拍或生活照片），"
+    "只输出合法 JSON，不要添加 Markdown 代码块或额外解释。\n"
+    "要求：\n"
+    "1. 如果是手绘简笔画/蜡笔画，请准确辨认角色物种（例如小狗、小猫、小恐龙、兔子等），不要把简笔画动物误判成玩偶。\n"
+    "2. 仔细识别底色、斑点/花纹颜色及位置、表情姿态，以及画在角色身上的随身物品或配饰（如蓝色书包、红围巾、皇冠、雨伞、火箭等）。\n"
+    "JSON 结构：{\"image_type\": \"画面类型\", \"summary\": \"1-2句整体描述\", "
+    "\"subjects\": [{\"name\": \"角色或物体简名\", \"appearance\": \"30-60字具体外形与花纹位置\", "
+    "\"accessories\": [\"带颜色的随身物品或配饰\"], \"position\": \"左/中/右等\"}], \"scene\": \"背景环境\"}"
+)
+PROMPT_REVISE_SYSTEM = (
+    "你是儿童绘本单页插画提示词改写专家。你会收到某页原有的画面提示词、本页出场角色固定外形、场景设定，以及用户的修改要求。\n"
+    "请将用户修改要求直接融合进原有画面提示词中，输出一段**精炼、无冲突、可直接用于生图模型的单幅静态画面中文描述（60–150 字）**。\n"
+    "规则：\n"
+    "1. 如果用户修改要求与原提示词有冲突，必须删除旧冲突描写，以用户修改要求为准。\n"
+    "2. 去掉“请修正以下验收项”“其余尽量保留”等元指令话术，全部转成具体可见的画面描写。\n"
+    "3. 保留未被要求改动的主体外观、配饰颜色、关键道具归属和镜头氛围，不要加入未出场角色，不要包含文字/字幕/气泡。\n"
+    "只返回 JSON：{\"prompt\": \"改写后的本格画面描述\"}"
+)
 
 
 class ComicError(ValueError):
@@ -120,21 +141,69 @@ def image_bytes(image, limit=1536):
     return buffer.getvalue()
 
 
-def image_prompt(story, index, revision=""):
+def _data_uri(encoded):
+    return "data:image/jpeg;base64," + base64.b64encode(encoded).decode("ascii")
+
+
+def _parse_json_content(raw):
+    text = str(raw or "").strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    return json.loads(text)
+
+
+def story_seed(story, index):
+    base = zlib.crc32(f"{story.title}|{story.setting}".encode("utf-8")) % 1_900_000_000
+    return base + index * 97
+
+
+def image_prompt(story, index, revision="", *, reference_count=0, has_style_anchor=False, edit_current=False):
     panel = story.panels[index]
-    cast = "\n".join(f"{c.name}：{c.appearance}" for c in story.characters
-                     if c.name in panel.visible_characters)
+    cast = "；".join(f"{c.name}：{c.appearance}" for c in story.characters
+                    if c.name in panel.visible_characters)
     adjustment = revision.strip()
-    return (
-        "绘制有声绘本中的一页横版彩色插画，只画一个静止瞬间。\n"
-        f"全书画风：{story.art_style}\n固定场景设定：{story.setting}\n"
-        f"跨页固定特征（仅约束本页已出现的对象，不因此增画其他角色或道具）：{story.continuity}\n"
-        f"本页出场角色及固定外形：\n{cast or '无角色出场，只画场景或道具'}\n"
-        f"本格画面：{panel.prompt}\n"
-        + (f"额外画面调整：{adjustment}\n" if adjustment else "")
-        + "以本格画面为准，只呈现截至本页已经发生且此刻可见的变化；不要提前画出后续事件。"
-          "保持角色颜色和轮廓，清楚表现道具所属及动作对象。不要添加未列出的角色，不要画文字、字幕或气泡。"
-    )
+    if edit_current and adjustment:
+        ref_hint = "若涉及主角外形、花纹或随身配饰，请严格与图2保持一致。" if reference_count > 0 else ""
+        return (
+            f"请直接修改图1中的画面，严格满足以下要求：{adjustment}。\n"
+            f"{ref_hint}保持图1原有的画风、主角身份以及未要求修改的区域不变，不要出现文字或对话气泡。\n"
+            f"本格画面：{panel.prompt}"
+        )
+
+    if reference_count > 0 and has_style_anchor:
+        ref_names = "、".join(f"图{n}" for n in range(1, reference_count + 1))
+        anchor_idx = reference_count + 1
+        header = (
+            f"严格保持{ref_names}中主角的物种、毛色、斑点位置和随身配饰完全一致，"
+            f"延续图{anchor_idx}的绘本画风与色彩质感，绘制全新的单幅绘本插画"
+            f"（按下方本格画面重新构图与摆姿，不要照搬图{anchor_idx}的姿势和构图）。\n"
+        )
+    elif reference_count > 0:
+        ref_names = "、".join(f"图{n}" for n in range(1, reference_count + 1))
+        header = (
+            f"严格保持{ref_names}中主角的物种、毛色、斑点位置和随身配饰完全一致，"
+            f"将其绘制成{story.art_style}风格的单幅完整绘本插画。\n"
+        )
+    elif has_style_anchor:
+        header = (
+            f"严格保持图1中已出场主角的外形、配色、配饰与绘本画风完全一致，"
+            f"按下方本格画面重新构图并绘制全新的单幅插画（不要照搬图1的姿势和构图）。\n"
+        )
+    else:
+        header = f"{story.art_style}，单幅完整绘本插画。\n"
+
+    parts = [header]
+    if adjustment:
+        parts.append(f"优先满足画面调整：{adjustment}\n")
+    parts.append(f"本格画面：{panel.prompt}\n")
+    parts.append(f"本页出场角色：{cast or '无角色出场，仅画场景或道具'}\n")
+    parts.append(f"固定场景：{story.setting}")
+    return "".join(parts).strip()
 
 
 class Services:
@@ -142,12 +211,15 @@ class Services:
         local = {**dotenv_values(ROOT / ".env"), **os.environ} if settings is None else settings
         parent = dotenv_values(ROOT.parent / ".env") if settings is None else {}
         self.deepseek_key = local.get("DEEPSEEK_API_KEY") or parent.get("LLM_API_KEY")
+        self.deepseek_model = local.get("DEEPSEEK_MODEL") or "deepseek-flash"
         self.dashscope_key = local.get("DASHSCOPE_API_KEY")
         self.school_key = local.get("SCHOOL_API_KEY")
         self.school_url = (local.get("SCHOOL_BASE_URL") or "").rstrip("/")
         self.siliconflow_key = local.get("SILICONFLOW_API_KEY")
         self.siliconflow_url = (local.get("SILICONFLOW_BASE_URL") or "https://api.siliconflow.cn/v1").rstrip("/")
         self.llm_provider = local.get("LLM_PROVIDER") or "school"
+        self.vision_provider = local.get("VISION_PROVIDER") or "auto"
+        self.vlm_model = local.get("VLM_MODEL") or "Qwen/Qwen3-VL-32B-Instruct"
         self.tts_provider = local.get("TTS_PROVIDER") or "edge"
         self.asr_provider = local.get("ASR_PROVIDER") or "siliconflow"
         self.image_provider = local.get("IMAGE_PROVIDER") or "siliconflow"
@@ -155,9 +227,14 @@ class Services:
         self.image_key = local.get("IMAGE_API_KEY")
         self.image_url = (local.get("IMAGE_BASE_URL") or "https://api.foxcoding.ai/v1").rstrip("/")
         self.image_model = local.get("IMAGE_MODEL") or (
-            "Kwai-Kolors/Kolors" if self.image_provider == "siliconflow" else
+            "Qwen/Qwen-Image" if self.image_provider == "siliconflow" else
             "qwen-image-3.0" if self.image_provider == "dashscope" else "gpt-image-2")
-        self.image_mode = local.get("IMAGE_MODE") or ("auto" if self.image_provider == "dashscope" else "prompt")
+        self.image_edit_model = local.get("IMAGE_EDIT_MODEL") or (
+            "Qwen/Qwen-Image-Edit-2509" if self.image_provider == "siliconflow" else self.image_model)
+        self.image_size = local.get("IMAGE_SIZE") or (
+            "1472x1140" if "Qwen-Image" in self.image_model else "1024x1024")
+        self.image_mode = local.get("IMAGE_MODE") or (
+            "auto" if self.image_provider in ("dashscope", "siliconflow") else "prompt")
         self.dashscope_url = (local.get("DASHSCOPE_BASE_URL") or "https://dashscope.aliyuncs.com/api/v1").rstrip("/")
         self.dashscope_chat_url = (local.get("DASHSCOPE_COMPATIBLE_BASE_URL") or
                                    self.dashscope_url.removesuffix("/api/v1") + "/compatible-mode/v1").rstrip("/")
@@ -191,14 +268,21 @@ class Services:
             raise ComicError(f"{label}连接失败或超时。请检查网络后重试。") from None
         return response
 
+    def _planner(self):
+        planner = {"school": self.school, "siliconflow": self.siliconflow, "dashscope": self.qwen,
+                   "deepseek": self.deepseek}.get(self.llm_provider)
+        if planner is None:
+            raise ComicError("LLM_PROVIDER 只能是 school、siliconflow、dashscope 或 deepseek。")
+        return planner
+
     def deepseek(self, text, system):
         response = self.request("https://api.deepseek.com/chat/completions", self.deepseek_key, "DeepSeek", json={
-            "model": "deepseek-flash", "thinking": {"type": "disabled"},
+            "model": self.deepseek_model, "thinking": {"type": "disabled"},
             "response_format": {"type": "json_object"}, "max_tokens": 4600,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": text}],
         })
         try:
-            return json.loads(response.json()["choices"][0]["message"]["content"])
+            return _parse_json_content(response.json()["choices"][0]["message"]["content"])
         except (ValueError, TypeError, KeyError, IndexError):
             raise ComicError("DeepSeek 未返回可读取的 JSON，请重试。") from None
 
@@ -209,7 +293,7 @@ class Services:
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": text}],
         })
         try:
-            return json.loads(response.json()["choices"][0]["message"]["content"])
+            return _parse_json_content(response.json()["choices"][0]["message"]["content"])
         except (ValueError, TypeError, KeyError, IndexError):
             raise ComicError("百炼故事规划未返回可读取的 JSON，请重试。") from None
 
@@ -221,7 +305,7 @@ class Services:
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": text}],
         })
         try:
-            return json.loads(response.json()["choices"][0]["message"]["content"])
+            return _parse_json_content(response.json()["choices"][0]["message"]["content"])
         except (ValueError, TypeError, KeyError, IndexError):
             raise ComicError("硅基流动故事规划未返回可读取的 JSON，请重试。") from None
 
@@ -235,9 +319,60 @@ class Services:
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": text}],
         })
         try:
-            return json.loads(response.json()["choices"][0]["message"]["content"])
+            return _parse_json_content(response.json()["choices"][0]["message"]["content"])
         except (ValueError, TypeError, KeyError, IndexError):
             raise ComicError("学校故事规划未返回可读取的 JSON，请重试。") from None
+
+    def describe_image(self, encoded):
+        if self.vision_provider == "local":
+            return None
+        if self.vision_provider not in ("auto", "siliconflow"):
+            raise ComicError("VISION_PROVIDER 只能是 auto、siliconflow 或 local。")
+        if not self.siliconflow_key:
+            if self.vision_provider == "siliconflow":
+                raise ComicError("请先配置硅基流动视觉识别的 SILICONFLOW_API_KEY。")
+            return None
+        response = self.request(
+            f"{self.siliconflow_url}/chat/completions",
+            self.siliconflow_key,
+            "硅基流动视觉识别",
+            json={
+                "model": self.vlm_model,
+                "response_format": {"type": "json_object"},
+                "temperature": 0.2,
+                "max_tokens": 900,
+                "messages": [
+                    {"role": "system", "content": VLM_SYSTEM_PROMPT},
+                    {"role": "user", "content": [
+                        {"type": "image_url", "image_url": {"url": _data_uri(encoded)}},
+                        {"type": "text", "text": "请识别图片里的主体角色、外形细节、斑纹配色与随身物品，并按 JSON 返回。"},
+                    ]},
+                ],
+            },
+        )
+        try:
+            return _parse_json_content(response.json()["choices"][0]["message"]["content"])
+        except (ValueError, TypeError, KeyError, IndexError):
+            raise ComicError("视觉模型未返回可读取的 JSON。") from None
+
+    def revise_panel_prompt(self, story, index, revision):
+        adjustment = revision.strip()
+        panel = story.panels[index]
+        if not adjustment:
+            return panel.prompt
+        cast = [{"name": c.name, "appearance": c.appearance}
+                for c in story.characters if c.name in panel.visible_characters]
+        payload = {
+            "原本格画面": panel.prompt,
+            "本页出场角色": cast,
+            "固定场景": story.setting,
+            "用户修改要求": adjustment,
+        }
+        result = self._planner()(json.dumps(payload, ensure_ascii=False), PROMPT_REVISE_SYSTEM)
+        rewritten = str(result.get("prompt") or "").strip() if isinstance(result, dict) else ""
+        if not rewritten:
+            raise ComicError("提示词改写未返回有效内容，请重试。")
+        return rewritten
 
     def plan(self, observation, request, style=DEFAULT_STYLE, voice=DEFAULT_VOICE):
         style = style.strip() or DEFAULT_STYLE
@@ -245,24 +380,21 @@ class Services:
         format_example = {
             "title": "标题", "synopsis": "用连贯自然的叙事散文写出完整故事，有起因、转折和结局",
             "narrator_voice": "tide",
-            "characters": [{"name": "角色名", "appearance": "稳定外形", "voice_id": "stella"}],
-            "setting": "各页共享的地点、时代、季节、固定场景与色彩锚点",
+            "characters": [{"name": "角色名", "appearance": "25-55字具体固定外形与随身配饰", "voice_id": "stella"}],
+            "setting": "20-60字固定场景与色彩锚点",
             "continuity": "各页始终不变的角色外形和关键道具特征，不写尚未发生的事件",
             "panels": [{"beat": "开端/发展/转折/高潮/结局之一",
                         "action": "谁用什么对谁做什么", "visible_characters": ["本格实际可见的角色名"],
                         "state_before": "动作开始时道具及角色状态",
                         "state_after": "动作完成后留下的变化",
-                        "prompt": "场景光线、构图、角色外形和位置、单一动作、此刻可见的前情痕迹",
+                        "prompt": "60-140字精炼镜头描述：景别、可见角色姿态与配饰、单一动作、光线和前情痕迹",
                         "narration": "补充本格人物动机或前后衔接的一句旁白",
                         "visual_checks": ["可从成图判断的主要动作", "可见的关键道具或跨格变化"],
                         "lines": [{"speaker": "角色名", "text": "简短中文台词"}]}],
         }
         payload = {"照片观察": observation, "用户要求": request, "画风描述": style, "配音描述": voice,
                    "JSON结构": format_example}
-        planner = {"school": self.school, "siliconflow": self.siliconflow, "dashscope": self.qwen,
-                   "deepseek": self.deepseek}.get(self.llm_provider)
-        if planner is None:
-            raise ComicError("LLM_PROVIDER 只能是 school、siliconflow、dashscope 或 deepseek。")
+        planner = self._planner()
         draft = planner(json.dumps(payload, ensure_ascii=False), DIRECTOR_PROMPT)
         review = {**payload, "原分镜": draft}
         try:
@@ -291,29 +423,102 @@ class Services:
                           "修复要求": "只输出修正后的完整 JSON。先核对角色名单、各页出场角色和说话人完全一致，再核对所有必填字段；保留故事因果和已确定的角色外形。"}
                 reviewed = planner(json.dumps(repair, ensure_ascii=False), REVIEWER_PROMPT)
 
-    def illustrate(self, story, index, originals, previous=None, revision=""):
-        prompt = image_prompt(story, index, revision)
+    def illustrate(self, story, index, originals, previous=None, revision="", *,
+                   anchor=None, current=None, edit_mode="generate", seed=None):
+        if isinstance(originals, (bytes, bytearray)):
+            orig_list = [bytes(originals)]
+        else:
+            orig_list = [bytes(item) for item in (originals or []) if item]
+        resolved_seed = story_seed(story, index) if seed is None else int(seed)
+
         if self.image_provider == "siliconflow":
-            payload = {"model": self.image_model, "prompt": prompt, "image_size": "1024x1024",
-                       "num_inference_steps": 20, "guidance_scale": 7.5}
-            if self.image_mode in ("auto", "reference"):
-                reference = image_bytes(previous) if previous is not None else originals[0] if originals else None
-                if reference is not None:
-                    payload["image"] = "data:image/jpeg;base64," + base64.b64encode(reference).decode("ascii")
+            style_ref = anchor if anchor is not None else previous
+            use_edit_model = (
+                self.image_mode in ("auto", "reference")
+                and "Edit" in self.image_edit_model
+            )
+            if use_edit_model and edit_mode == "edit" and current is not None and revision.strip():
+                refs = [image_bytes(current)]
+                if orig_list:
+                    refs.append(orig_list[0])
+                prompt = image_prompt(story, index, revision,
+                                      reference_count=1 if orig_list else 0, edit_current=True)
+                payload = {
+                    "model": self.image_edit_model,
+                    "prompt": prompt,
+                    "negative_prompt": NEGATIVE_PROMPT,
+                    "cfg": 4.0,
+                    "num_inference_steps": 25,
+                    "seed": resolved_seed,
+                    "image": _data_uri(refs[0]),
+                }
+                if len(refs) > 1:
+                    payload["image2"] = _data_uri(refs[1])
+            elif use_edit_model and (orig_list or style_ref is not None):
+                if orig_list:
+                    # Anchor every panel directly to uploaded character reference(s) without injecting
+                    # previous full-scene images, preventing pose/background copy-paste across panels.
+                    refs = orig_list[:3]
+                    prompt = image_prompt(story, index, revision,
+                                          reference_count=len(refs),
+                                          has_style_anchor=False)
+                else:
+                    refs = [image_bytes(style_ref)]
+                    prompt = image_prompt(story, index, revision,
+                                          reference_count=0, has_style_anchor=True)
+                payload = {
+                    "model": self.image_edit_model,
+                    "prompt": prompt,
+                    "negative_prompt": NEGATIVE_PROMPT,
+                    "cfg": 4.0,
+                    "num_inference_steps": 25,
+                    "seed": resolved_seed,
+                    "image": _data_uri(refs[0]),
+                }
+                if len(refs) > 1:
+                    payload["image2"] = _data_uri(refs[1])
+                if len(refs) > 2:
+                    payload["image3"] = _data_uri(refs[2])
+            else:
+                prompt = image_prompt(story, index, revision)
+                if "Qwen-Image" in self.image_model:
+                    payload = {
+                        "model": self.image_model,
+                        "prompt": prompt,
+                        "negative_prompt": NEGATIVE_PROMPT,
+                        "image_size": self.image_size,
+                        "cfg": 4.0,
+                        "num_inference_steps": 30,
+                        "seed": resolved_seed,
+                    }
+                else:
+                    payload = {
+                        "model": self.image_model,
+                        "prompt": prompt,
+                        "negative_prompt": NEGATIVE_PROMPT,
+                        "image_size": self.image_size,
+                        "num_inference_steps": 20,
+                        "guidance_scale": 7.5,
+                        "seed": resolved_seed,
+                    }
+                    if self.image_mode in ("auto", "reference"):
+                        reference = orig_list[0] if orig_list else (image_bytes(previous) if previous is not None else None)
+                        if reference is not None:
+                            payload["image"] = _data_uri(reference)
             response = self.request(f"{self.siliconflow_url}/images/generations", self.siliconflow_key,
-                                    "硅基流动可图生图", json=payload)
+                                    "硅基流动生图", json=payload)
             try:
                 item = response.json()["images"][0]
             except (ValueError, KeyError, IndexError, TypeError):
-                raise ComicError("硅基流动可图未返回可读取的图片地址。") from None
+                raise ComicError("硅基流动生图未返回可读取的图片地址。") from None
         elif self.image_provider == "dashscope":
+            prompt = image_prompt(story, index, revision)
             content = []
             if self.image_mode in ("auto", "reference"):
-                refs = originals[:2] if previous is not None else originals[:3]
+                refs = orig_list[:2] if previous is not None else orig_list[:3]
                 if previous is not None:
                     refs = [*refs, image_bytes(previous)]
-                content.extend({"image": "data:image/jpeg;base64," + base64.b64encode(ref).decode("ascii")}
-                               for ref in refs)
+                content.extend({"image": _data_uri(ref)} for ref in refs)
             content.append({"text": prompt})
             response = self.request(f"{self.dashscope_url}/services/aigc/multimodal-generation/generation",
                                     self.dashscope_key, "百炼生图", json={
@@ -328,15 +533,17 @@ class Services:
             except (ValueError, KeyError, IndexError, TypeError, StopIteration, AttributeError):
                 raise ComicError("百炼生图未返回可读取的图片地址。") from None
         elif self.image_mode == "reference":
+            prompt = image_prompt(story, index, revision)
             payload = {"model": self.image_model, "prompt": prompt, "size": "1536x1024", "quality": "high", "n": 1}
             files = [("image[]", (f"reference-{i}.jpg", original, "image/jpeg"))
-                     for i, original in enumerate(originals, 1)]
+                     for i, original in enumerate(orig_list, 1)]
             if previous is not None:
                 files.append(("image[]", ("previous-panel.jpg", image_bytes(previous), "image/jpeg")))
             response = self.request(f"{self.image_url}/images/edits", self.image_key, "生图接口",
                                     data={**payload, "n": "1"}, files=files)
             item = None
         else:
+            prompt = image_prompt(story, index, revision)
             payload = {"model": self.image_model, "prompt": prompt, "size": "1536x1024", "quality": "high", "n": 1}
             response = self.request(f"{self.image_url}/images/generations", self.image_key, "生图接口", json=payload)
             item = None
